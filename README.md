@@ -13,7 +13,8 @@
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
-  <a href="docs/install.md">AI Agent Install Guide</a> ·
+  <a href="#how-to-activate-in-your-ai-agent">How to Activate in AI Agents</a> ·
+  <a href="docs/install.md">Install Guide</a> ·
   <a href="#commands">Commands</a> ·
   <a href="docs/troubleshooting.md">Troubleshooting</a>
 </p>
@@ -76,10 +77,30 @@ Then complete the **one-time 10-second extension step** in Chrome, Edge, or Brav
 
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 2. Turn ON **Developer mode** (top-right).
-3. Click **Load unpacked** and select `~/.snaptab/extension` (printed by `snaptab setup`).
+3. Click **Load unpacked**, paste the **exact full path** printed by `snaptab setup` (e.g. `C:\Users\<you>\.snaptab\extension` on Windows or `/Users/<you>/.snaptab/extension` on macOS) directly into the **Folder** box, and click **Select Folder**.
+   - *(Tip: Select the `extension` subfolder containing `manifest.json`, not `.snaptab`. Or run `snaptab setup --open` to view it in Explorer/Finder.)*
 4. A green **`ON`** badge appears on **SnapTab Bridge** when connected.
 
 *(Optional for Windows desktop control from sandboxed AI agents)*: Run `snaptab app daemon` once in your Windows terminal so sandboxed agents can reach your authorized desktop windows over `127.0.0.1:19227`.
+
+---
+
+## How to Activate in Your AI Agent
+
+`snaptab setup` automatically installs SnapTab's global `SKILL.md` for **Claude Code, Codex, Cursor, Antigravity, Gemini CLI, GitHub Copilot**, and `~/.agents/skills/snaptab`.
+
+To activate SnapTab in **any chat**, simply include the **`snaptab`** keyword in your prompt (for example, `"using snaptab, ..."`):
+
+| What you want to do | Example prompt to your AI agent |
+|---|---|
+| **Continue in an open browser tab** | `"Using snaptab, check my open Chrome tab and fill out the form."` |
+| **Target a specific browser** | `"Using snaptab on Edge, switch to my GitHub tab and read the latest PR comments."` |
+| **Read any link with near-zero tokens** | `"Using snaptab, read https://github.com/LinMhlaDoRh/snaptab and explain how it works."` |
+| **Search web / GitHub / HN / YouTube** | `"Using snaptab, search Hacker News for browser automation and summarize the top 3."` |
+| **Control an installed Windows app** | `"Using snaptab, inspect my open Notepad window, add the summary, and press Ctrl+S."` |
+| **Replay a saved 0-token workflow** | `"Using snaptab, run my site-search macro for 'playwright'."` |
+
+> **Why mention `snaptab`?** Most AI agents have their own built-in vision/screenshot browser tool that burns 1,500–3,000+ tokens per step. Saying **"using snaptab"** tells your agent to use the `snaptab` skill & CLI instead — keeping your token usage near zero.
 
 ---
 

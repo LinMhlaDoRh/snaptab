@@ -541,7 +541,8 @@ def build_parser() -> argparse.ArgumentParser:
     msp = macro_sub.add_parser("delete", help="Delete a saved macro")
     msp.add_argument("name")
 
-    sub.add_parser("setup", help="Install extension, global skills/rules, and start bridge")
+    sp = sub.add_parser("setup", help="Install extension, global skills, and start bridge")
+    sp.add_argument("--open", action="store_true", dest="open_folder", help="Open the unpacked extension folder in File Explorer / Finder")
 
     sp = sub.add_parser("tabs", help="List open tabs (compact URLs by default)")
     sp.add_argument("--full", action="store_true", help="Show full untruncated tab titles and URLs")
@@ -717,20 +718,25 @@ def main() -> None:
     if args.cmd == "setup":
         from snaptab.setup_cmd import run_setup
 
-        res = run_setup(ensure_bridge_fn=_ensure_bridge)
+        res = run_setup(ensure_bridge_fn=_ensure_bridge, open_folder=bool(args.open_folder))
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False))
         else:
+            ec = res.get("extension_check") or {}
             print("snaptab setup complete.")
-            print(f"Extension folder: {res['extension_dir']}")
-            print(f"Skills installed: {len(res['skills'])} | Rules installed: {len(res['rules'])}")
+            print(f"Extension folder: {res['extension_dir']} ({ec.get('name', 'SnapTab Bridge')} v{ec.get('version', '')})")
+            print(f"Skills installed: {len(res['skills'])}")
             br = res.get("bridge") or {}
             if br.get("connected"):
                 print(f"Extension bridge: CONNECTED browsers={br.get('browsers')}")
             else:
                 print(f"Extension bridge: LISTENING ws://127.0.0.1:{DEFAULT_BRIDGE_WS_PORT}")
-                print("Next (one-time in Chrome/Edge/Brave): open chrome://extensions -> Developer mode -> Load unpacked -> select the extension folder above.")
-        sys.exit(0)
+                print("Next (one-time in Chrome/Edge/Brave):")
+                print("  1. Open chrome://extensions (or edge://extensions / brave://extensions)")
+                print("  2. Turn ON 'Developer mode' (top-right)")
+                print(f"  3. Click 'Load unpacked' -> paste this EXACT path into the Folder box: {res['extension_dir']}")
+                print("  4. Remove any older conflicting bridge extension on port 19226 if present.")
+        sys.exit(0 if res.get("ok") else 1)
 
     if args.cmd == "macro" and args.macro_cmd != "run":
         from snaptab.macros import delete_macro, list_macros, load_macro, save_macro
