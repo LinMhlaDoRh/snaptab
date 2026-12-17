@@ -1,56 +1,38 @@
 ---
 name: snaptab
 description: >-
-  Near-zero-token CLI & Manifest V3 browser extension (`snaptab`) for controlling
-  live Chrome, Edge, or Brave tabs without CDP prompts or screenshots, driving a
-  persistent headless browser, and optionally reading/searching 14 platforms via
-  Agent Reach. Use when inspecting or interacting with open browser tabs, scraping
-  JS-rendered pages, filling forms, extracting tables, or running repeatable macros.
+  Near-zero-token unified CLI & MV3 browser extension (`snaptab`) for controlling
+  live Chrome, Edge, or Brave tabs (zero CDP prompts, zero screenshots), reading
+  and searching the web/platforms natively without a browser, and operating
+  installed Windows desktop apps via UI Automation accessibility trees.
 ---
 
-# SnapTab — Near-Zero-Token Browser Control
+# SnapTab — Near-Zero-Token Browser, Web & Desktop Control
 
-`snaptab` is a fast, stdlib-only CLI (`snaptab` on `PATH`) combining:
-1. **Live Tab Control (`--attach`)** — connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`) to your **already-open Chrome, Edge, or Brave** tabs with **zero CDP prompts** and **zero automation banners**, preserving all cookies and logins.
-2. **In-Browser Token Compression** — compact `[ref]` snapshots, DOM diffing (`--diff`), in-browser `grep`, `snap --only/--match`, structured `forms` and `tables`, single-call batching (`run`), and zero-token saved `macro`s.
-3. **Standalone Persistent Browser** — headless or `--headed` Chromium via Playwright.
-4. **Optional Agent Reach Integration** — unified `read`, `search`, `reach`, and `doctor` across 14 platforms when `agent-reach` is installed.
+`snaptab` is a fast, unified CLI (`snaptab` on `PATH`) built around a 4-tier token-saving pyramid:
+1. **Built-In Zero-Browser Web & Platform Engine (`read` / `search`)** — reads & searches GitHub, YouTube (with `--subtitles`), Hacker News, Wikipedia, ArXiv, StackOverflow, V2EX, Reddit, and the general web directly via compact HTTP/API extraction with `--grep` filtering (0 browser RAM, no external `agent-reach` needed).
+2. **Smart Tab-First Live Browser Control (`go`, `--attach`, `fetch`)** — connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`) to your **already-open Chrome, Edge, or Brave** tabs with **zero CDP prompts** and **zero automation banners**. `snaptab go <url|keyword> --snap` reuses an already-open tab in-place (preserving cookies/logins) or opens a new tab; `snaptab --attach fetch <path>` executes authenticated in-tab `fetch()` calls.
+3. **Zero-Screenshot Desktop & Installed App Control (`app`)** — drives native Windows desktop apps (Explorer, Notepad, Office, VS Code, Slack, Spotify, native Save/Open dialogs) via Windows UI Automation (`[ref]` trees + `--diff` + direct UIA `Invoke`/`Value` patterns) and discovers installed direct 0-token CLIs (`snaptab app installed`).
+4. **Unified Cross-App Batching & Zero-Token Macros (`run` / `macro`)** — chains browser + `app.*` desktop steps in 1 call and saves repeatable workflows as parameterized macros.
 
 ## Quick Decision Guide
 
 | Goal | Command |
 |---|---|
-| List open Chrome/Edge/Brave tabs | `snaptab --attach tabs` (`--browser edge` if multiple browsers open) |
-| Switch to a live tab & inspect elements in 1 call | `snaptab --attach tab <idx\|keyword> --snap` |
-| Find specific text without dumping full page | `snaptab --attach grep "<pattern>" [--context 1]` |
-| Inspect only inputs, buttons, links, or matching items | `snaptab --attach snap --only inputs` / `snap --match "save"` |
-| Extract form fields or tables | `snaptab --attach forms` / `snaptab --attach tables` |
+| Read any URL/repo/video/article with 0 browser RAM | `snaptab read <url> [--grep "<pat>"] [--subtitles]` |
+| Zero-key web or platform search | `snaptab search [github\|youtube\|hn\|wiki\|arxiv\|so\|reddit] "<query>"` |
+| Jump to an open tab or open URL in real browser | `snaptab go <url\|keyword> --snap` |
+| List open Chrome/Edge/Brave tabs | `snaptab --attach tabs` (`--browser edge` if multiple open) |
+| Authenticated in-tab API call (reuses cookies) | `snaptab --attach fetch <url-or-path> [--method POST --body '...']` |
+| Search page text or extract forms/tables | `snaptab --attach grep "<pat>"` / `forms` / `tables` |
 | Interact & return ONLY changed elements | `snaptab --attach click <ref> --diff` / `fill <ref> "<text>" --diff` |
-| Run a multi-step batch in 1 tool call | `echo '[...]' \| snaptab --attach run` |
-| Save / replay a zero-token macro | `snaptab macro save <name> --file steps.json` → `snaptab --attach macro run <name> --var k=v` |
-| Read or search a URL / platform (Agent Reach) | `snaptab read <url>` / `snaptab search [channel] "<query>"` |
-| Check bridge, daemon & channel health | `snaptab doctor` |
+| List open Windows apps / installed apps & CLIs | `snaptab app windows` / `snaptab app installed [--match <kw>]` |
+| Inspect & control any desktop app (no screenshots) | `snaptab app snap [win]` → `app click <ref> --diff` / `app fill <ref> "x"` / `app keys "Ctrl+S"` |
+| Run mixed browser + desktop batch or macro | `snaptab --attach run --file steps.json` / `snaptab --attach macro run <name> --var k=v` |
+| Check bridge, desktop UIA & web health | `snaptab doctor` |
 
-## Live Tab Workflow (`--attach`)
+## Setup Notes
 
-```bash
-snaptab --attach tabs
-snaptab --attach tab github --snap
-snaptab --attach snap --only inputs
-snaptab --attach fill 1 "hello" --diff
-snaptab --attach click 2 --diff
-snaptab --attach grep "invoice|total" --context 1
-```
-
-If `--attach` reports the extension is not connected:
-1. Run `snaptab setup` to unpack the extension to `~/.snaptab/extension`.
-2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, and **Load unpacked** `~/.snaptab/extension`.
-3. Do **not** run `snaptab --attach stop` after finishing a task unless the user explicitly asks to stop the bridge.
-
-## Token-Saving Rules
-
-- Prefer `grep`, `forms`, `tables`, and `snap --only/--match` over full `text` or full `snap`.
-- Combine navigation + inspection (`tab <kw> --snap`, `open <url> --snap`) and actions + inspection (`click <ref> --diff`, `fill <ref> "x" --diff`).
-- Batch consecutive actions with `run` or reusable `macro`s.
-- Never take screenshots unless explicitly requested.
-- Never bypass CAPTCHAs, human-verification gates, or login walls.
+- Run `snaptab setup` once to unpack `~/.snaptab/extension` and install global skills, then load unpacked in `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
+- For desktop app control from sandboxed AI agents, run `snaptab app daemon` once in your Windows terminal (`127.0.0.1:19227`).
+- Never take screenshots unless explicitly requested; never bypass CAPTCHAs, human-verification gates, or login walls.

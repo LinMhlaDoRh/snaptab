@@ -376,6 +376,41 @@ class BrowserController:
             res = self.page.evaluate(expr)
             return {"ok": True, "result": res}
 
+        if op == "fetch":
+            fetch_js = """async (opts) => {
+              try {
+                const init = { method: (opts.method || 'GET').toUpperCase(), credentials: 'include', headers: opts.headers || {} };
+                if (opts.body != null && init.method !== 'GET' && init.method !== 'HEAD') {
+                  init.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+                }
+                const resp = await fetch(opts.url, init);
+                const text = await resp.text();
+                const maxC = Number(opts.max_chars || 3500);
+                const truncated = text.length > maxC;
+                const body = truncated ? text.slice(0, maxC) + `\\n... [truncated ${maxC}/${text.length} chars]` : text;
+                return { ok: resp.ok, status: resp.status, content_type: resp.headers.get('content-type') || '', url: resp.url || opts.url, truncated, body };
+              } catch (err) {
+                return { ok: false, error: String(err && err.message ? err.message : err) };
+              }
+            }"""
+            return self.page.evaluate(fetch_js, params)
+
+        if op == "go":
+            raw_target = str(params.get("target") or params.get("url") or "").strip()
+            if not raw_target:
+                return {"ok": False, "error": "Missing target URL or keyword"}
+            pages = self._all_pages()
+            needle = raw_target.lower()
+            for i, p in enumerate(pages):
+                if needle in (p.url or "").lower() or needle in (p.title() or "").lower():
+                    self._active_index = i
+                    p.bring_to_front()
+                    return self._attach_post_snap(
+                        {"ok": True, "reused": True, "index": i, "title": p.title(), "url": p.url},
+                        params,
+                    )
+            return self.execute("open", {**params, "url": raw_target})
+
         if op == "tabs":
             pages = self._all_pages()
             return {

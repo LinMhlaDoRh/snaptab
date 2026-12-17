@@ -1,8 +1,8 @@
 <h1 align="center">⚡ SnapTab</h1>
 
 <p align="center">
-  <strong>Near-zero-token live & headless browser control for AI agents.</strong><br/>
-  Control your already-open Chrome, Edge, or Brave tabs — no screenshots, no CDP prompts, no automation banners.
+  <strong>Near-zero-token unified browser, web/platform, and Windows desktop control for AI agents.</strong><br/>
+  Control your open Chrome/Edge/Brave tabs, read & search sites without a browser, and operate installed Windows apps — zero screenshots, zero CDP prompts, zero automation banners.
 </p>
 
 <p align="center">
@@ -22,26 +22,21 @@
 
 ## Why SnapTab?
 
-Most browser MCP servers and vision agents burn through your context window on every click:
+Most browser MCP servers and computer-use vision agents burn thousands of tokens on every step:
 
-| Approach | Typical Cost per Step | Live Logged-In Tabs | Chrome Prompts / Banners |
-|---|---|---|---|
-| Raw HTML / DOM dump | ~15,000+ tokens | No (fresh browser) | Automation bar |
-| Vision / Screenshot loops | ~1,500–2,000 tokens | Rarely | Automation bar |
-| Raw CDP (`chrome://inspect`) | ~300–800 tokens | Yes | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab (`--attach`)** | **~15–150 tokens** (`snap --diff`, `grep`, `forms`) | **Yes (Chrome, Edge, Brave)** | **None (MV3 extension bridge)** |
+| Approach | Typical Cost (10-Step Task) | Live Logged-In Tabs | Native Desktop Apps | Prompts / Banners |
+|---|---|---|---|---|
+| Vision / Computer-Use Screenshot Loops | ~18,000–32,000 tokens | Rarely | Yes (fragile pixels) | Automation bar |
+| Raw HTML / MCP Server (35+ Tool Schemas) | ~5,000–12,000 tokens | Rarely | Separate MCP server | CDP prompt / bar |
+| Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
+| **SnapTab v0.3** | **~120–450 tokens** *(~5–10 tokens via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
 
-### Key Capabilities
+### 4-Tier Zero-Token Architecture
 
-- **Zero-prompt live tab control (`--attach`)**: Uses a local Manifest V3 extension (**SnapTab Bridge**) over `ws://127.0.0.1:19226` with native `chrome.tabs` and `chrome.scripting` APIs. Continues right where you left off in your logged-in tabs with zero CDP dialogs and zero *"controlled by automated test software"* banners.
-- **Compact `[ref]` snapshots + DOM diffing (`--diff`)**: Maps visible interactive elements to short handles (`[1] btn "Save"`) and supports `--diff` directly on `snap`, `click`, `fill`, `type`, `select`, `press`, and `tab` so follow-up steps send *only* what changed.
-- **In-browser filtering before tokens hit your LLM**:
-  - `grep "<pattern>"` — returns only matching line numbers & lines.
-  - `snap --only inputs|buttons|links` and `snap --match "<regex>"` — filters elements inside the page.
-  - `forms` & `tables` — extracts form fields (with `@ref`s and `<select>` options) or compact pipe-delimited tables without page prose.
-- **Single-call batching (`run`) & zero-token `macro`s**: Save repeatable workflows with `{{var}}` placeholders and replay them in one command with zero intermediate LLM turns.
-- **Fast stdlib-only CLI**: Zero heavy top-level imports in `cli.py` (~500 ms startup).
-- **Optional [Agent Reach](https://github.com/Panniantong/agent-reach) integration**: Unified `read`, `search`, `reach`, and `doctor` across 14 platforms (GitHub, YouTube, Reddit, X/Twitter, Bilibili, V2EX, Xiaohongshu, LinkedIn, BOSS Zhipin, Xueqiu, Facebook, Instagram, Xiaoyuzhou, Web).
+1. **Built-In Zero-Browser Web & Platform Engine (`read` / `search`)**: Native stdlib readers & searchers for **GitHub**, **YouTube** (`--subtitles` transcript deduping), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web** (clean HTML extractor + Jina Reader + Exa free search + DuckDuckGo fallback), with `--grep` line filtering — zero browser RAM, no external `agent-reach` required.
+2. **Smart Tab-First Live Browser Bridge (`go`, `--attach`, `fetch`)**: Connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`) using native `chrome.tabs` + `chrome.scripting` (zero CDP prompts, zero automation banners). `snaptab go <url|keyword> --snap` reuses an already-open tab in-place or opens a new tab; `snaptab --attach fetch <path>` executes authenticated in-tab `fetch()` calls reusing your real session cookies.
+3. **Zero-Screenshot Windows Desktop & Installed App Control (`app`)**: Walks the **Windows UI Automation (UIA) Accessibility Tree** of any desktop window (File Explorer, Notepad, Office, VS Code, Slack, Spotify, native Save/Open dialogs) using the exact same `[ref]` + `--diff` format as browser `snap`, invokes controls directly via UIA `Invoke`/`Value`/`Toggle` patterns (no mouse needed), and discovers installed direct 0-token CLIs (`snaptab app installed`).
+4. **Unified Cross-App Batching & Zero-Token Macros (`run` / `macro`)**: Chain browser steps and `app.*` desktop steps in a single command, or save parameterized `{{var}}` workflows for ~0-token replay.
 
 ---
 
@@ -49,11 +44,13 @@ Most browser MCP servers and vision agents burn through your context window on e
 
 ```mermaid
 flowchart LR
-    A["AI Agent / Terminal"] -->|snaptab CLI| B["Local Bridge (127.0.0.1:19225/19226)"]
+    A["AI Agent / Terminal"] -->|read / search| W["Built-In Web & Platform Engine (0 RAM)"]
+    A -->|go / --attach / fetch| B["SnapTab Bridge (127.0.0.1:19225/19226)"]
     B <-->|Outbound WebSocket| C["SnapTab Bridge MV3 Extension"]
-    C -->|chrome.tabs + chrome.scripting| D["Your Live Chrome / Edge / Brave Tabs"]
-    A -->|Standalone mode| E["Persistent Playwright Daemon (127.0.0.1:19223)"]
-    A -->|read / search / reach| F["Agent Reach (optional, 14 platforms)"]
+    C -->|chrome.tabs + chrome.scripting| D["Live Chrome / Edge / Brave Tabs"]
+    A -->|app windows/snap/click/fill| U["Windows UIA Desktop Controller (127.0.0.1:19227)"]
+    U -->|UI Automation Tree| N["Installed Windows Apps & Dialogs"]
+    A -->|Standalone fallback| E["Persistent Playwright Daemon (127.0.0.1:19223)"]
 ```
 
 ---
@@ -82,16 +79,30 @@ Then complete the **one-time 10-second extension step** in Chrome, Edge, or Brav
 3. Click **Load unpacked** and select `~/.snaptab/extension` (printed by `snaptab setup`).
 4. A green **`ON`** badge appears on **SnapTab Bridge** when connected.
 
+*(Optional for Windows desktop control from sandboxed AI agents)*: Run `snaptab app daemon` once in your Windows terminal so sandboxed agents can reach your authorized desktop windows over `127.0.0.1:19227`.
+
 ---
 
 ## Commands
 
-### Live Open Tabs (`--attach`)
+### Built-In Zero-Browser Read & Search (0 Browser RAM)
 
 ```bash
+snaptab read https://github.com/LinMhlaDoRh/snaptab
+snaptab read https://www.youtube.com/watch?v=jNQXAC9IVRw --subtitles --grep "elephant"
+snaptab read https://arxiv.org/abs/2303.08774 --max-chars 2000
+snaptab search github "playwright" --limit 5
+snaptab search hn "browser automation" --limit 5
+snaptab search "latest python release" --limit 5
+```
+
+### Smart Tab-First & Live Open Tabs (`go` / `--attach` / `fetch`)
+
+```bash
+snaptab go github --snap                           # Reuse open GitHub tab (or open new tab) + snap
 snaptab --attach tabs                              # List open tabs (compact URLs; --full for raw)
 snaptab --attach --browser edge tabs               # Target Edge when multiple browsers are open
-snaptab --attach tab github --snap                 # Switch tab by keyword + snap in 1 call
+snaptab --attach fetch /api/me.json                # Authenticated in-tab fetch() reusing cookies
 snaptab --attach snap --only inputs                # Only visible form inputs
 snaptab --attach snap --match "save|submit"        # Filter interactive elements by regex/substring
 snaptab --attach grep "invoice|total" --context 1  # In-browser line grep
@@ -99,35 +110,35 @@ snaptab --attach forms                             # Structured form fields + se
 snaptab --attach tables --max-rows 20              # Compact pipe-delimited tables
 snaptab --attach fill 1 "Deploy v2" --diff         # Fill + return only DOM diff
 snaptab --attach click 4 --diff                    # Click + return only DOM diff
-snaptab --attach type 2 "Hello" --clear --submit   # Keystroke typing (works on contenteditable)
-snaptab --attach screenshot ./page.png             # Save screenshot to disk (never dumped inline)
 ```
 
-### Batching (`run`) & Zero-Token Macros (`macro`)
+### Zero-Screenshot Windows Desktop & Installed Apps (`app`)
 
 ```bash
-# Run multiple steps in one command (pipe via stdin on PowerShell or bash)
-echo '[{"op":"fill","target":"1","text":"hello"},{"op":"click","target":"2"},{"op":"grep","pattern":"Saved"}]' | snaptab --attach run
+snaptab app installed --match "code"               # Discover installed CLIs ([cli]) & desktop apps ([app])
+snaptab app windows                                # List open Windows desktop windows
+snaptab app snap Notepad                           # Compact UIA [ref] snapshot of Notepad (0 screenshots)
+snaptab app fill 3 "Draft notes" --window Notepad  # Set text directly via UIA ValuePattern
+snaptab app keys "Ctrl+S" --window Notepad         # Send keyboard shortcut
+snaptab app click 4 --window Notepad --diff        # Invoke button via UIA InvokePattern + diff
+snaptab app launch calc                            # Launch an installed app
+```
 
-# Save a parameterized macro once, replay anytime with zero intermediate LLM turns
+### Mixed Browser + Desktop Batching (`run`) & Zero-Token Macros (`macro`)
+
+```bash
+# Mix browser steps and `app.*` desktop steps in a single command
+echo '[{"op":"go","target":"github"},{"op":"grep","pattern":"Release"},{"op":"app.focus","window":"Notepad"}]' | snaptab --attach run
+
+# Save a parameterized macro once, replay anytime with ~0 tokens
 echo '[{"op":"fill","target":"1","text":"{{query}}","submit":true},{"op":"wait","ms":800},{"op":"text","max_chars":2500}]' | snaptab macro save site-search --desc "Search current site"
-snaptab --attach macro run site-search --var query="playwright"
+snaptab --attach macro run site-search --var query="snaptab"
 snaptab macro list
 ```
 
-### Standalone Persistent Browser
+### Health Check
 
 ```bash
-snaptab open https://example.com --snap
-snaptab text --max-chars 3500
-snaptab stop
-```
-
-### Unified Platform Read & Search (Optional Agent Reach)
-
-```bash
-snaptab read https://github.com/LinMhlaDoRh/snaptab
-snaptab search github "playwright" --limit 5
 snaptab doctor
 ```
 
@@ -137,7 +148,7 @@ snaptab doctor
 
 - All local daemons bind strictly to `127.0.0.1` — never exposed to your LAN or internet.
 - Password inputs (`type="password"`) are never read or printed by `snap` or `forms`.
-- No cookies, tokens, or page contents are ever sent to external servers by SnapTab.
+- Anti-bot / human-verification gates (CAPTCHAs, Cloudflare Turnstile) are detected and halted cleanly — never bypassed.
 - See [SECURITY.md](SECURITY.md) for details.
 
 ## License

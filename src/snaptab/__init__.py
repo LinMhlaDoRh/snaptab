@@ -1,3 +1,3 @@
-"""SnapTab: near-zero-token live & headless browser CLI for AI agents."""
+"""SnapTab: near-zero-token unified browser, web/platform, and desktop CLI for AI agents."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

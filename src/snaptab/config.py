@@ -10,6 +10,7 @@ DEFAULT_PORT = int(os.environ.get("SNAPTAB_PORT", "19223"))
 DEFAULT_ATTACH_PORT = int(os.environ.get("SNAPTAB_ATTACH_PORT", "19224"))
 DEFAULT_BRIDGE_HTTP_PORT = int(os.environ.get("SNAPTAB_BRIDGE_HTTP_PORT", "19225"))
 DEFAULT_BRIDGE_WS_PORT = int(os.environ.get("SNAPTAB_BRIDGE_WS_PORT", "19226"))
+DEFAULT_DESKTOP_PORT = int(os.environ.get("SNAPTAB_DESKTOP_PORT", "19227"))
 DEFAULT_PROFILE = os.environ.get("SNAPTAB_PROFILE", "default")
 
 STATE_DIR = Path.home() / ".snaptab"

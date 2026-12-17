@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "snaptab"
-version = "0.2.0"
-description = "Near-zero-token CLI & MV3 browser extension for AI agents to control live Chrome/Edge/Brave tabs without CDP prompts or screenshots"
+version = "0.3.0"
+description = "Near-zero-token unified browser, web/platform, and Windows UIA desktop app CLI for AI agents — zero CDP prompts, zero screenshots"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

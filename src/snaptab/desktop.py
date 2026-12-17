@@ -1,0 +1,688 @@
+"""Near-zero-token Windows desktop & installed application controller for snaptab.
+
+Uses Windows UI Automation (UIA) accessibility trees instead of screenshots —
+returning compact `[ref]` control snapshots + `--diff`, invoking native UIA
+patterns (`Invoke`, `Value`, `Toggle`, `SelectionItem`), discovering installed
+apps & direct CLIs, and optionally serving over localhost HTTP (`127.0.0.1:19227`)
+so both interactive terminals and sandboxed AI agents can control authorized
+Windows apps cleanly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+from snaptab.config import DEFAULT_DESKTOP_PORT, STATE_DIR
+from snaptab.dom import compute_snap_diff
+
+DESKTOP_REFS_PATH = STATE_DIR / "desktop_refs.json"
+
+COMMON_CLI_TOOLS = [
+    ("git", "Version control"),
+    ("gh", "GitHub CLI"),
+    ("code", "VS Code editor"),
+    ("docker", "Docker containers"),
+    ("ffmpeg", "Audio/video processing"),
+    ("yt-dlp", "YouTube/media metadata & download"),
+    ("soffice", "LibreOffice headless document conversion"),
+    ("blender", "Blender 3D CLI"),
+    ("vlc", "VLC media player"),
+    ("winget", "Windows package manager"),
+    ("python", "Python runtime"),
+    ("uv", "Fast Python package & tool runner"),
+    ("node", "Node.js runtime"),
+    ("npm", "Node package manager"),
+    ("curl", "HTTP client"),
+    ("rg", "Ripgrep fast search"),
+    ("fd", "Fast file finder"),
+    ("obsidian", "Obsidian notes"),
+]
+
+_PS_UIA_PREAMBLE = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class SnapTabWin32 {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+    public static void ClickAt(int x, int y) {
+        SetCursorPos(x, y);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+    }
+}
+"@
+"""
+
+
+def _run_ps_json(script: str, timeout: float = 20.0) -> dict[str, Any]:
+    if os.name != "nt":
+        return {
+            "ok": False,
+            "error": "Native UIA desktop control is currently supported on Windows (os.name == 'nt').",
+        }
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh") or "powershell.exe"
+    full_script = _PS_UIA_PREAMBLE + "\n" + script
+    encoded = base64.b64encode(full_script.encode("utf-16le")).decode("ascii")
+    try:
+        proc = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"Desktop UIA command timed out after {timeout}s"}
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if out:
+        # Take last valid JSON line/object
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            for line in reversed(out.splitlines()):
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        return json.loads(s)
+                    except Exception:
+                        continue
+            return {"ok": False, "error": f"Non-JSON UIA output: {out[:400]}"}
+    return {"ok": False, "error": err or f"PowerShell exited with code {proc.returncode}"}
+
+
+def discover_installed_apps(match: str | None = None, limit: int = 40) -> dict[str, Any]:
+    """Discover installed CLI tools and Windows Start Menu desktop apps."""
+    needle = (match or "").strip().lower()
+    clis: list[dict[str, str]] = []
+    for name, desc in COMMON_CLI_TOOLS:
+        path = shutil.which(name)
+        if not path:
+            continue
+        if needle and needle not in name.lower() and needle not in desc.lower():
+            continue
+        clis.append({"name": name, "kind": "cli", "desc": desc, "path": path})
+
+    apps: list[dict[str, str]] = []
+    if os.name == "nt":
+        start_dirs = [
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        seen: set[str] = set()
+        for root in start_dirs:
+            if not root.is_dir():
+                continue
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem.strip()
+                low = stem.lower()
+                if not stem or low in seen or "uninstall" in low or "readme" in low or "help" in low:
+                    continue
+                if needle and needle not in low:
+                    continue
+                seen.add(low)
+                apps.append({"name": stem, "kind": "app", "path": str(lnk)})
+                if len(apps) >= limit:
+                    break
+            if len(apps) >= limit:
+                break
+        apps.sort(key=lambda x: x["name"].lower())
+
+    return {
+        "ok": True,
+        "clis": clis[:limit],
+        "apps": apps[:limit],
+    }
+
+
+def _save_refs(state: dict[str, Any]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        DESKTOP_REFS_PATH.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_refs() -> dict[str, Any]:
+    if not DESKTOP_REFS_PATH.is_file():
+        return {}
+    try:
+        return json.loads(DESKTOP_REFS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _to_sendkeys(keys: str) -> str:
+    """Convert human-readable shortcuts like 'Ctrl+S', 'Alt+F4', 'Enter' to SendKeys syntax."""
+    mapping = {
+        "enter": "{ENTER}",
+        "return": "{ENTER}",
+        "esc": "{ESC}",
+        "escape": "{ESC}",
+        "tab": "{TAB}",
+        "backspace": "{BACKSPACE}",
+        "delete": "{DELETE}",
+        "del": "{DELETE}",
+        "up": "{UP}",
+        "down": "{DOWN}",
+        "left": "{LEFT}",
+        "right": "{RIGHT}",
+        "home": "{HOME}",
+        "end": "{END}",
+        "pgup": "{PGUP}",
+        "pgdn": "{PGDN}",
+        "space": " ",
+        "f1": "{F1}", "f2": "{F2}", "f3": "{F3}", "f4": "{F4}",
+        "f5": "{F5}", "f6": "{F6}", "f7": "{F7}", "f8": "{F8}",
+        "f9": "{F9}", "f10": "{F10}", "f11": "{F11}", "f12": "{F12}",
+    }
+    raw = keys.strip()
+    if "+" not in raw:
+        return mapping.get(raw.lower(), raw)
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
+    prefix = ""
+    for mod in parts[:-1]:
+        ml = mod.lower()
+        if ml in ("ctrl", "control"):
+            prefix += "^"
+        elif ml == "alt":
+            prefix += "%"
+        elif ml == "shift":
+            prefix += "+"
+    key = parts[-1]
+    key_out = mapping.get(key.lower(), key.lower() if len(key) == 1 else key)
+    return f"{prefix}({key_out})" if len(key_out) == 1 and prefix else f"{prefix}{key_out}"
+
+
+class DesktopController:
+    """Stateful Windows UIA desktop controller with `[ref]` caching and `--diff`."""
+
+    def __init__(self) -> None:
+        self._last_snaps: dict[str, dict[str, Any]] = {}
+        self._refs: dict[str, Any] = _load_refs()
+
+    def execute(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
+        if op == "ping":
+            return {"ok": True, "desktop": True, "platform": os.name}
+
+        if op == "installed":
+            return discover_installed_apps(
+                match=params.get("match"),
+                limit=int(params.get("limit", 40)),
+            )
+
+        if op == "windows":
+            script = r"""
+$procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
+$list = @()
+$idx = 0
+foreach ($p in $procs) {
+    $list += [ordered]@{
+        index = $idx
+        pid = $p.Id
+        proc = $p.ProcessName
+        title = $p.MainWindowTitle
+        hwnd = [int64]$p.MainWindowHandle
+    }
+    $idx++
+}
+[ordered]@{ ok = $true; count = $list.Count; windows = $list } | ConvertTo-Json -Depth 4 -Compress
+"""
+            return _run_ps_json(script)
+
+        if op == "focus":
+            query = str(params.get("window") or "").strip()
+            if not query:
+                return {"ok": False, "error": "Missing window name/PID to focus"}
+            script = f"""
+$q = {json.dumps(query)}.ToLower()
+$procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
+$hit = $null
+foreach ($p in $procs) {{
+    if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
+        $hit = $p; break
+    }}
+}}
+if (-not $hit) {{
+    [ordered]@{{ ok = $false; error = "No open window matching '{query}'" }} | ConvertTo-Json -Compress
+}} else {{
+    [SnapTabWin32]::ShowWindow($hit.MainWindowHandle, 9) | Out-Null
+    [SnapTabWin32]::SetForegroundWindow($hit.MainWindowHandle) | Out-Null
+    [ordered]@{{ ok = $true; pid = $hit.Id; proc = $hit.ProcessName; title = $hit.MainWindowTitle }} | ConvertTo-Json -Compress
+}}
+"""
+            return _run_ps_json(script)
+
+        if op == "launch":
+            target = str(params.get("target") or "").strip()
+            if not target:
+                return {"ok": False, "error": "Missing app name or executable to launch"}
+            if os.name != "nt":
+                return {"ok": False, "error": "App launch is supported on Windows"}
+            # Resolve Start Menu shortcut if not directly on PATH
+            exe_path = shutil.which(target)
+            if not exe_path and not Path(target).exists():
+                disc = discover_installed_apps(match=target, limit=5)
+                if disc.get("apps"):
+                    exe_path = disc["apps"][0]["path"]
+            launch_target = exe_path or target
+            try:
+                os.startfile(launch_target)  # type: ignore[attr-defined]
+                return {"ok": True, "launched": launch_target}
+            except Exception as exc:
+                return {"ok": False, "error": f"Could not launch '{target}': {exc}"}
+
+        if op == "close":
+            query = str(params.get("window") or "").strip()
+            if not query:
+                return {"ok": False, "error": "Missing window name/PID to close"}
+            script = f"""
+$q = {json.dumps(query)}.ToLower()
+$procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
+$hit = $null
+foreach ($p in $procs) {{
+    if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
+        $hit = $p; break
+    }}
+}}
+if (-not $hit) {{
+    [ordered]@{{ ok = $false; error = "No open window matching '{query}'" }} | ConvertTo-Json -Compress
+}} else {{
+    $closed = $hit.CloseMainWindow()
+    [ordered]@{{ ok = $true; closed = $closed; pid = $hit.Id; title = $hit.MainWindowTitle }} | ConvertTo-Json -Compress
+}}
+"""
+            return _run_ps_json(script)
+
+        if op == "snap":
+            return self._snap(params)
+
+        if op in ("click", "fill"):
+            res = self._interact(op, params)
+            if res.get("ok") and (params.get("diff") or params.get("snap")):
+                snap_res = self._snap({
+                    "window": params.get("window") or res.get("window_title"),
+                    "limit": int(params.get("limit", 50)),
+                    "diff": bool(params.get("diff")),
+                })
+                if snap_res.get("ok"):
+                    res["snap"] = snap_res
+            return res
+
+        if op == "keys":
+            keys = str(params.get("keys") or "")
+            if not keys:
+                return {"ok": False, "error": "Missing keys to send"}
+            win_q = str(params.get("window") or "")
+            sk = _to_sendkeys(keys)
+            script = f"""
+$q = {json.dumps(win_q)}.ToLower()
+if ($q) {{
+    $procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
+    foreach ($p in $procs) {{
+        if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
+            [SnapTabWin32]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
+            [SnapTabWin32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+            Start-Sleep -Milliseconds 120
+            break
+        }}
+    }}
+}}
+[System.Windows.Forms.SendKeys]::SendWait({json.dumps(sk)})
+[ordered]@{{ ok = $true; sent = {json.dumps(keys)} }} | ConvertTo-Json -Compress
+"""
+            return _run_ps_json(script)
+
+        return {"ok": False, "error": f"Unknown desktop operation: {op}"}
+
+    def _snap(self, params: dict[str, Any]) -> dict[str, Any]:
+        window_q = str(params.get("window") or "").strip()
+        limit = int(params.get("limit", 50))
+        only = str(params.get("only") or "").strip().lower()
+        match_q = str(params.get("match") or "").strip().lower()
+        want_diff = bool(params.get("diff"))
+
+        script = rf"""
+$q = {json.dumps(window_q)}.ToLower()
+$limit = {limit}
+$only = {json.dumps(only)}
+$matchQ = {json.dumps(match_q)}
+$targetEl = $null
+$winTitle = ""
+$winPid = 0
+$winProc = ""
+if ($q) {{
+    $procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
+    foreach ($p in $procs) {{
+        if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
+            $targetEl = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+            $winTitle = $p.MainWindowTitle
+            $winPid = $p.Id
+            $winProc = $p.ProcessName
+            break
+        }}
+    }}
+    if (-not $targetEl) {{
+        [ordered]@{{ ok = $false; error = "No open window matching '{window_q}'" }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+}} else {{
+    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($focused) {{
+        $winPid = $focused.Current.ProcessId
+        try {{
+            $p = Get-Process -Id $winPid -ErrorAction SilentlyContinue
+            if ($p -and $p.MainWindowHandle -ne 0) {{
+                $targetEl = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+                $winTitle = $p.MainWindowTitle
+                $winProc = $p.ProcessName
+            }}
+        }} catch {{}}
+    }}
+    if (-not $targetEl) {{
+        $procs = @(Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }})
+        if ($procs.Count -eq 0) {{
+            [ordered]@{{ ok = $false; error = "No visible desktop windows found (if running in a sandbox, start `snaptab app daemon` in your Windows terminal)." }} | ConvertTo-Json -Compress
+            exit 0
+        }}
+        $p = $procs[0]
+        $targetEl = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+        $winTitle = $p.MainWindowTitle
+        $winPid = $p.Id
+        $winProc = $p.ProcessName
+    }}
+}}
+
+$wantedTypes = @("Button","Edit","ComboBox","CheckBox","RadioButton","MenuItem","TabItem","ListItem","Hyperlink","TreeItem","Document","Slider")
+$shortMap = @{{
+    Button="btn"; Edit="edit"; ComboBox="sel"; CheckBox="chk"; RadioButton="radio";
+    MenuItem="menu"; TabItem="tab"; ListItem="item"; Hyperlink="link"; TreeItem="tree";
+    Document="doc"; Slider="slider"
+}}
+$all = $targetEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+$items = @()
+$total = 0
+$ref = 0
+$count = $all.Count
+for ($i = 0; $i -lt $count; $i++) {{
+    if ($items.Count -ge $limit) {{ break }}
+    $el = $all.Item($i)
+    try {{
+        if ($el.Current.IsOffscreen) {{ continue }}
+        $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+        if ($wantedTypes -notcontains $ct) {{ continue }}
+        $total++
+        $tag = $shortMap[$ct]
+        if ($only -eq "buttons" -and $tag -notin @("btn","menu","tab")) {{ continue }}
+        if ($only -eq "inputs" -and $tag -notin @("edit","sel","chk","radio","doc")) {{ continue }}
+        if ($only -eq "menus" -and $tag -ne "menu") {{ continue }}
+        $name = ($el.Current.Name -replace '\s+', ' ').Trim()
+        $aid = ($el.Current.AutomationId -replace '\s+', ' ').Trim()
+        $val = ""
+        $vp = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
+            try {{ $val = ($vp.Current.Value -replace '\s+', ' ').Trim() }} catch {{}}
+        }}
+        if (-not $name -and -not $aid -and $tag -notin @("edit","doc","sel")) {{ continue }}
+        if ($matchQ) {{
+            $hay = "$name $aid $val $tag".ToLower()
+            if (-not $hay.Contains($matchQ)) {{ continue }}
+        }}
+        $rect = $el.Current.BoundingRectangle
+        if ($rect.Width -lt 2 -or $rect.Height -lt 2) {{ continue }}
+        $ref++
+        $cx = [int]($rect.Left + $rect.Width / 2)
+        $cy = [int]($rect.Top + $rect.Height / 2)
+        $item = [ordered]@{{
+            ref = $ref
+            tag = $tag
+            control_type = $ct
+            label = if ($name.Length -gt 60) {{ $name.Substring(0, 59) + "…" }} else {{ $name }}
+            automation_id = $aid
+            cx = $cx
+            cy = $cy
+        }}
+        if ($val) {{
+            $item["value"] = if ($val.Length -gt 40) {{ $val.Substring(0, 39) + "…" }} else {{ $val }}
+        }}
+        if (-not $el.Current.IsEnabled) {{ $item["disabled"] = $true }}
+        $items += $item
+    }} catch {{ continue }}
+}}
+
+[ordered]@{{
+    ok = $true
+    title = $winTitle
+    url = "app://$winProc (pid=$winPid)"
+    pid = $winPid
+    proc = $winProc
+    total_found = $total
+    shown = $items.Count
+    items = $items
+}} | ConvertTo-Json -Depth 5 -Compress
+"""
+        res = _run_ps_json(script, timeout=25.0)
+        if not res.get("ok"):
+            return res
+
+        win_key = f"{res.get('proc', '')}:{res.get('pid', '')}"
+        prev = self._last_snaps.get(win_key)
+        self._last_snaps[win_key] = res
+        self._refs = {
+            "pid": res.get("pid"),
+            "proc": res.get("proc"),
+            "title": res.get("title"),
+            "items": res.get("items", []),
+        }
+        _save_refs(self._refs)
+
+        if want_diff:
+            return compute_snap_diff(prev, res)
+        return res
+
+    def _interact(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        target = str(params.get("target") or "").strip()
+        if target.startswith("@"):
+            target = target[1:]
+        win_q = str(params.get("window") or "").strip()
+        text = str(params.get("text") or "")
+        submit = bool(params.get("submit"))
+
+        ref_item: dict[str, Any] | None = None
+        if target.isdigit():
+            ref_num = int(target)
+            for it in self._refs.get("items") or []:
+                if it.get("ref") == ref_num:
+                    ref_item = it
+                    break
+            if not ref_item:
+                return {"ok": False, "error": f"Desktop @ref {ref_num} not found. Run `snaptab app snap` first."}
+            if not win_q and self._refs.get("pid"):
+                win_q = str(self._refs["pid"])
+
+        want_name = (ref_item.get("label") or "") if ref_item else target
+        want_aid = (ref_item.get("automation_id") or "") if ref_item else ""
+        want_ct = (ref_item.get("control_type") or "") if ref_item else ""
+        cx = int(ref_item.get("cx", 0)) if ref_item else 0
+        cy = int(ref_item.get("cy", 0)) if ref_item else 0
+
+        script = rf"""
+$q = {json.dumps(win_q)}.ToLower()
+$action = {json.dumps(action)}
+$wantName = {json.dumps(want_name)}
+$wantAid = {json.dumps(want_aid)}
+$wantCt = {json.dumps(want_ct)}
+$cx = {cx}
+$cy = {cy}
+$fillText = {json.dumps(text)}
+$submit = ${str(submit).lower()}
+
+$targetWin = $null
+$winTitle = ""
+$procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
+foreach ($p in $procs) {{
+    if (-not $q -or $p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
+        $targetWin = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+        $winTitle = $p.MainWindowTitle
+        [SnapTabWin32]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
+        [SnapTabWin32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+        break
+    }}
+}}
+if (-not $targetWin) {{
+    [ordered]@{{ ok = $false; error = "Target window not found" }} | ConvertTo-Json -Compress
+    exit 0
+}}
+
+$hit = $null
+$all = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+for ($i = 0; $i -lt $all.Count; $i++) {{
+    $el = $all.Item($i)
+    try {{
+        if ($wantAid -and $el.Current.AutomationId -eq $wantAid) {{
+            if (-not $wantCt -or ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '') -eq $wantCt) {{
+                $hit = $el; break
+            }}
+        }}
+        if ($wantName) {{
+            $nm = ($el.Current.Name -replace '\s+', ' ').Trim()
+            if ($nm -eq $wantName -or ($nm.ToLower().Contains($wantName.ToLower()) -and -not $wantAid)) {{
+                if (-not $wantCt -or ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '') -eq $wantCt) {{
+                    $hit = $el; break
+                }}
+            }}
+        }}
+    }} catch {{ continue }}
+}}
+
+if ($action -eq "click") {{
+    if ($hit) {{
+        $ip = $null
+        $tp = $null
+        $sp = $null
+        if ($hit.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {{
+            $ip.Invoke()
+            [ordered]@{{ ok = $true; method = "uia-invoke"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+            exit 0
+        }}
+        if ($hit.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tp)) {{
+            $tp.Toggle()
+            [ordered]@{{ ok = $true; method = "uia-toggle"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+            exit 0
+        }}
+        if ($hit.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {{
+            $sp.Select()
+            [ordered]@{{ ok = $true; method = "uia-select"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+            exit 0
+        }}
+        $r = $hit.Current.BoundingRectangle
+        [SnapTabWin32]::ClickAt([int]($r.Left + $r.Width / 2), [int]($r.Top + $r.Height / 2))
+        [ordered]@{{ ok = $true; method = "rect-click"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    if ($cx -gt 0 -and $cy -gt 0) {{
+        [SnapTabWin32]::ClickAt($cx, $cy)
+        [ordered]@{{ ok = $true; method = "cached-rect-click"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    [ordered]@{{ ok = $false; error = "Control not found: $wantName" }} | ConvertTo-Json -Compress
+    exit 0
+}}
+
+if ($action -eq "fill") {{
+    if (-not $hit) {{
+        [ordered]@{{ ok = $false; error = "Input control not found: $wantName" }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    $vp = $null
+    if ($hit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
+        $vp.SetValue($fillText)
+        if ($submit) {{
+            $hit.SetFocus()
+            [System.Windows.Forms.SendKeys]::SendWait("{{ENTER}}")
+        }}
+        [ordered]@{{ ok = $true; method = "uia-value"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    $hit.SetFocus()
+    Start-Sleep -Milliseconds 80
+    [System.Windows.Forms.SendKeys]::SendWait("^a")
+    [System.Windows.Forms.SendKeys]::SendWait($fillText)
+    if ($submit) {{ [System.Windows.Forms.SendKeys]::SendWait("{{ENTER}}") }}
+    [ordered]@{{ ok = $true; method = "focus-sendkeys"; window_title = $winTitle; target = $wantName }} | ConvertTo-Json -Compress
+    exit 0
+}}
+"""
+        return _run_ps_json(script, timeout=20.0)
+
+
+def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
+    """Serve DesktopController over 127.0.0.1 HTTP for fast, sandbox-safe access."""
+    controller = DesktopController()
+    should_stop = False
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal should_stop
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            try:
+                payload = json.loads(raw)
+                op = payload.get("op", "")
+                params = payload.get("params", {})
+                if op == "stop":
+                    should_stop = True
+                    res: dict[str, Any] = {"ok": True, "message": "desktop daemon stopping"}
+                else:
+                    res = controller.execute(op, params)
+                out = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            except Exception as exc:
+                out = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+    server = HTTPServer(("127.0.0.1", port), Handler)
+    server.timeout = 0.5
+    try:
+        while not should_stop:
+            server.handle_request()
+    finally:
+        server.server_close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="snaptab Windows UIA desktop daemon")
+    parser.add_argument("--port", type=int, default=DEFAULT_DESKTOP_PORT)
+    args = parser.parse_args()
+    run_desktop_daemon(port=args.port)
+
+
+if __name__ == "__main__":
+    main()

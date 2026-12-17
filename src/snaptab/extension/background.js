@@ -34,7 +34,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.2.0" }));
+    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.3.0" }));
   };
 
   ws.onmessage = async (event) => {
@@ -601,6 +601,34 @@ function pageEval(expr) {
   }
 }
 
+async function pageFetch(opts) {
+  try {
+    const url = String(opts.url || "");
+    const method = String(opts.method || "GET").toUpperCase();
+    const headers = opts.headers || {};
+    const maxChars = Number(opts.maxChars || 3500);
+    const init = { method, credentials: "include", headers };
+    if (opts.body != null && method !== "GET" && method !== "HEAD") {
+      init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+    }
+    const resp = await fetch(url, init);
+    const ct = (resp.headers && resp.headers.get("content-type")) || "";
+    const text = await resp.text();
+    const truncated = text.length > maxChars;
+    const body = truncated ? text.slice(0, maxChars) + `\n... [truncated ${maxChars}/${text.length} chars]` : text;
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      content_type: ct,
+      url: resp.url || url,
+      truncated,
+      body,
+    };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
 // --- Command router ---
 
 async function handleCommand(op, params) {
@@ -825,6 +853,84 @@ async function handleCommand(op, params) {
   if (op === "eval") {
     const tab = await resolveTab(null, true);
     return await execInTab(tab.id, pageEval, [params.js], "MAIN");
+  }
+
+  if (op === "fetch") {
+    const tab = await resolveTab(null, true);
+    return await execInTab(tab.id, pageFetch, [
+      {
+        url: params.url,
+        method: params.method || "GET",
+        headers: params.headers || {},
+        body: params.body ?? null,
+        maxChars: params.max_chars || 3500,
+      },
+    ], "MAIN");
+  }
+
+  if (op === "go") {
+    const rawTarget = String(params.target || params.url || "").trim();
+    if (!rawTarget) return { ok: false, error: "Missing target URL or keyword" };
+    const tabs = await getTabs();
+    const looksLikeUrl = /^(https?:\/\/|file:\/\/)/i.test(rawTarget) || (/^[\w-]+(\.[\w-]+)+([/:?#].*)?$/.test(rawTarget) && !rawTarget.includes(" "));
+    const fullUrl = looksLikeUrl ? (/^(https?:|file:)/i.test(rawTarget) ? rawTarget : "https://" + rawTarget) : null;
+
+    let matchTab = null;
+    if (fullUrl) {
+      const norm = fullUrl.replace(/\/+$/, "").toLowerCase();
+      matchTab = tabs.find((t) => (t.url || "").replace(/\/+$/, "").toLowerCase() === norm);
+      if (!matchTab) {
+        try {
+          const parsed = new URL(fullUrl);
+          const wantPath = parsed.pathname.replace(/\/+$/, "");
+          if (!wantPath) {
+            matchTab = tabs.find((t) => {
+              try { return new URL(t.url || "").hostname.toLowerCase() === parsed.hostname.toLowerCase(); }
+              catch (_) { return false; }
+            });
+          }
+        } catch (_) {}
+      }
+    } else {
+      const needle = rawTarget.toLowerCase();
+      matchTab = tabs.find(
+        (t) => (t.title || "").toLowerCase().includes(needle) || (t.url || "").toLowerCase().includes(needle)
+      );
+    }
+
+    let tab = matchTab;
+    let reused = true;
+    if (tab) {
+      activeTabId = tab.id;
+      await chrome.tabs.update(tab.id, { active: true });
+      if (tab.windowId != null) {
+        try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (_) {}
+      }
+    } else if (fullUrl) {
+      reused = false;
+      tab = await chrome.tabs.create({ url: fullUrl, active: true });
+      activeTabId = tab.id;
+      await waitForTabLoad(tab.id, 20000);
+      tab = await chrome.tabs.get(tab.id);
+    } else {
+      return { ok: false, error: `No open tab matching '${rawTarget}' and it is not a URL.` };
+    }
+
+    const res = { ok: true, reused, tab_id: tab.id, url: tab.url || "", title: tab.title || "" };
+    if (params.snap && !isInternalUrl(tab.url || "")) {
+      const snapRes = await execInTab(tab.id, pageSnap, [
+        {
+          limit: params.limit || 50,
+          viewportOnly: !!params.viewport_only,
+          hrefs: !!params.hrefs,
+          match: params.match || null,
+          only: params.only || null,
+        },
+      ]);
+      if (snapRes) snapRes.tab_id = tab.id;
+      res.snap = snapRes;
+    }
+    return res;
   }
 
   if (op === "run") {

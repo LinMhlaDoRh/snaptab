@@ -19,6 +19,7 @@ from snaptab.config import (
     DEFAULT_ATTACH_PORT,
     DEFAULT_BRIDGE_HTTP_PORT,
     DEFAULT_BRIDGE_WS_PORT,
+    DEFAULT_DESKTOP_PORT,
     DEFAULT_PORT,
     DEFAULT_PROFILE,
     EXTENSION_DIR,
@@ -115,6 +116,54 @@ def _is_running(port: int) -> dict[str, Any] | None:
         return res if res.get("ok") else None
     except Exception:
         return None
+
+
+def _desktop_status() -> dict[str, Any] | None:
+    try:
+        res = _post(DEFAULT_DESKTOP_PORT, "ping", {}, timeout=0.8)
+        return res if res.get("ok") else None
+    except Exception:
+        return None
+
+
+def _desktop_exec(op: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Execute a desktop UIA operation via the user-session daemon if running, else in-process."""
+    if _desktop_status():
+        return _post(DEFAULT_DESKTOP_PORT, op, params, timeout=30.0)
+    from snaptab.desktop import DesktopController
+
+    return DesktopController().execute(op, params)
+
+
+def _print_desktop_result(op: str, res: dict[str, Any], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print(f"ERROR: {res.get('error', 'unknown error')}", file=sys.stderr)
+        return 1
+    if op == "windows":
+        wins = res.get("windows") or []
+        print(f"WINDOWS {len(wins)}")
+        for w in wins:
+            print(f"[{w['index']}] {_short_text(w.get('title', ''), 60)} | proc={w.get('proc')} pid={w.get('pid')}")
+    elif op == "installed":
+        clis = res.get("clis") or []
+        apps = res.get("apps") or []
+        print(f"INSTALLED clis={len(clis)} apps={len(apps)}")
+        for c in clis:
+            print(f"[cli] {c['name']} — {c.get('desc', '')}")
+        for a in apps:
+            print(f"[app] {a['name']}")
+    elif op == "snap":
+        print(_format_snap(res))
+    else:
+        if "snap" in res:
+            print(_format_snap(res["snap"]))
+        else:
+            summary = {k: v for k, v in res.items() if k != "ok"}
+            print("OK" + (f" {json.dumps(summary, ensure_ascii=False)}" if summary else ""))
+    return 0
 
 
 def _ensure_daemon(
@@ -257,11 +306,18 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
 
     if op == "snap":
         print(_format_snap(res))
-    elif op == "open":
+    elif op in ("open", "go"):
+        prefix = "[reused] " if res.get("reused") else ""
         if "snap" in res:
+            if prefix:
+                print(prefix.strip())
             print(_format_snap(res["snap"]))
         else:
-            print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
+            print(f"{prefix}{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
+    elif op == "fetch":
+        print(f"FETCH {res.get('status', '')} | {res.get('content_type', '')} | {_short_url(res.get('url', ''), 70)}")
+        print("---")
+        print(res.get("body", ""))
     elif op == "text":
         print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
         print("---")
@@ -375,6 +431,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--snap", action="store_true", help="Also return compact interactive snapshot")
     sp.add_argument("--limit", type=int, default=50)
     sp.add_argument("--wait-until", default="domcontentloaded", choices=["domcontentloaded", "load", "networkidle"])
+
+    sp = sub.add_parser("go", help="Smart Tab-First router: reuse matching open Chrome/Edge/Brave tab or open a new tab")
+    sp.add_argument("target", help="URL or open-tab keyword")
+    sp.add_argument("--snap", action="store_true", help="Also return compact interactive snapshot")
+    sp.add_argument("--limit", type=int, default=50)
+
+    sp = sub.add_parser("fetch", help="Authenticated in-tab fetch() reusing the active tab's cookies/session")
+    sp.add_argument("url", help="Relative or absolute URL to fetch from inside the active tab")
+    sp.add_argument("--method", default="GET")
+    sp.add_argument("--header", action="append", default=[], help="Extra header 'Key: Value'")
+    sp.add_argument("--body", default=None, help="Request body string/JSON")
+    sp.add_argument("--max-chars", type=int, default=3500)
 
     sp = sub.add_parser("snap", help="List visible interactive elements with @ref IDs")
     sp.add_argument("--limit", type=int, default=50)
@@ -496,22 +564,63 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="Check daemon status")
     sub.add_parser("stop", help="Stop background browser daemon")
 
-    # Unified Agent Reach commands
-    sp = sub.add_parser("read", help="Smart read: uses agent-reach for platforms/clean read, or --browser for live JS")
+    # Unified Native Web & Platform Reach commands
+    sp = sub.add_parser("read", help="Smart zero-browser read (GitHub/YouTube/HN/Wiki/ArXiv/SO/V2EX/Web) with live-browser fallback")
     sp.add_argument("url")
-    sp.add_argument("--max-chars", type=int, default=6000)
-    sp.add_argument("--browser", action="store_true", help="Force live browser rendering instead of agent-reach")
+    sp.add_argument("--max-chars", type=int, default=3500)
+    sp.add_argument("--grep", default=None, help="Filter output to matching lines only")
+    sp.add_argument("--context", type=int, default=0, help="Lines of context around --grep matches")
+    sp.add_argument("--subtitles", action="store_true", help="Include deduplicated YouTube transcript/captions")
+    sp.add_argument("--browser", action="store_true", help="Force live browser rendering instead of zero-browser reader")
 
-    sp = sub.add_parser("search", help="Search web or a specific platform via agent-reach (e.g. search github 'query' or search 'query')")
+    sp = sub.add_parser("search", help="Zero-key web or platform search (github, youtube, hn, wiki, arxiv, so, reddit, or web)")
     sp.add_argument("query_parts", nargs="+", help="[channel] <query>")
     sp.add_argument("--limit", type=int, default=5)
-    sp.add_argument("--max-chars", type=int, default=6000)
+    sp.add_argument("--max-chars", type=int, default=3500)
 
-    sp = sub.add_parser("reach", help="Pass any command directly to agent-reach with compact output")
+    sp = sub.add_parser("reach", help="Pass any command directly to optional agent-reach CLI with compact output")
     sp.add_argument("reach_args", nargs=argparse.REMAINDER)
-    sp.add_argument("--max-chars", type=int, default=6000)
+    sp.add_argument("--max-chars", type=int, default=3500)
 
-    sub.add_parser("doctor", help="Show unified status of snaptab daemon and all agent-reach channels")
+    # Native Windows UI Automation (UIA) Desktop & Installed App Control
+    sp = sub.add_parser("app", help="Zero-screenshot Windows desktop & installed app control via UI Automation")
+    app_sub = sp.add_subparsers(dest="app_cmd", required=True)
+    app_sub.add_parser("windows", aliases=["list"], help="List open desktop windows")
+    asp = app_sub.add_parser("installed", help="Discover installed desktop apps and direct 0-token CLI tools")
+    asp.add_argument("--match", default=None, help="Filter by name substring")
+    asp.add_argument("--limit", type=int, default=40)
+    asp = app_sub.add_parser("snap", help="Snapshot interactive controls of a desktop window with @ref IDs")
+    asp.add_argument("window", nargs="?", default=None, help="Window title, process name, or PID (default: focused window)")
+    asp.add_argument("--limit", type=int, default=50)
+    asp.add_argument("--only", default=None, choices=["buttons", "inputs", "menus"])
+    asp.add_argument("--match", default=None)
+    asp.add_argument("--diff", action="store_true", help="Return only changed controls since last snap")
+    asp = app_sub.add_parser("click", help="Invoke/click a desktop control by @ref or name (no mouse needed for UIA controls)")
+    asp.add_argument("target")
+    asp.add_argument("--window", default=None)
+    asp.add_argument("--diff", action="store_true")
+    asp.add_argument("--snap", action="store_true")
+    asp = app_sub.add_parser("fill", help="Set text on a desktop input control by @ref or name")
+    asp.add_argument("target")
+    asp.add_argument("text")
+    asp.add_argument("--window", default=None)
+    asp.add_argument("--submit", action="store_true")
+    asp.add_argument("--diff", action="store_true")
+    asp.add_argument("--snap", action="store_true")
+    asp = app_sub.add_parser("keys", help="Send keyboard shortcuts (e.g. Ctrl+S, Alt+F4, Enter) to a window")
+    asp.add_argument("keys")
+    asp.add_argument("--window", default=None)
+    asp = app_sub.add_parser("focus", help="Bring a desktop window to the foreground")
+    asp.add_argument("window")
+    asp = app_sub.add_parser("launch", help="Launch an installed desktop app or executable")
+    asp.add_argument("target")
+    asp = app_sub.add_parser("close", help="Gracefully close a desktop window")
+    asp.add_argument("window")
+    app_sub.add_parser("daemon", help="Run user-session Windows UIA desktop daemon on 127.0.0.1:19227")
+    app_sub.add_parser("status", help="Check Windows UIA desktop daemon status")
+    app_sub.add_parser("stop", help="Stop Windows UIA desktop daemon")
+
+    sub.add_parser("doctor", help="Show unified status of browser bridge, desktop UIA, native web, and optional agent-reach")
 
     return p
 
@@ -669,10 +778,56 @@ def main() -> None:
                 print(f"OK deleted '{args.name}'" if removed else f"Macro '{args.name}' not found.")
             sys.exit(0 if removed else 1)
 
+    if args.cmd == "app":
+        acmd = args.app_cmd
+        if acmd == "daemon":
+            from snaptab.desktop import run_desktop_daemon
+
+            run_desktop_daemon(port=DEFAULT_DESKTOP_PORT)
+            sys.exit(0)
+        if acmd == "status":
+            dst = _desktop_status()
+            if args.as_json:
+                print(json.dumps({"ok": True, "daemon_running": bool(dst), "port": DEFAULT_DESKTOP_PORT}))
+            elif dst:
+                print(f"RUNNING (DESKTOP UIA DAEMON) port={DEFAULT_DESKTOP_PORT}")
+            else:
+                print(f"DIRECT MODE (no daemon on port {DEFAULT_DESKTOP_PORT}; run `snaptab app daemon` for user-session bridge)")
+            sys.exit(0)
+        if acmd == "stop":
+            if _desktop_status():
+                res = _post(DEFAULT_DESKTOP_PORT, "stop", {}, timeout=5.0)
+                sys.exit(_print_desktop_result("stop", res, args.as_json))
+            print("Already stopped.")
+            sys.exit(0)
+
+        op_name = "windows" if acmd in ("windows", "list") else acmd
+        d_params: dict[str, Any] = {}
+        if op_name == "installed":
+            d_params = {"match": args.match, "limit": args.limit}
+        elif op_name == "snap":
+            d_params = {"window": args.window, "limit": args.limit, "only": args.only, "match": args.match, "diff": args.diff}
+        elif op_name == "click":
+            d_params = {"target": args.target, "window": args.window, "diff": args.diff, "snap": args.snap}
+        elif op_name == "fill":
+            d_params = {"target": args.target, "text": args.text, "window": args.window, "submit": args.submit, "diff": args.diff, "snap": args.snap}
+        elif op_name == "keys":
+            d_params = {"keys": args.keys, "window": args.window}
+        elif op_name in ("focus", "close"):
+            d_params = {"window": args.window}
+        elif op_name == "launch":
+            d_params = {"target": args.target}
+
+        res = _desktop_exec(op_name, d_params)
+        sys.exit(_print_desktop_result(op_name, res, args.as_json))
+
     if args.cmd == "doctor":
         daemon = _is_running(DEFAULT_PORT)
         attached = _is_running(DEFAULT_ATTACH_PORT)
         bridge = _ensure_bridge()
+        desk = _desktop_status()
+        from snaptab.web import NATIVE_CHANNELS
+
         if args.as_json:
             reach_data = run_reach(["doctor"]) if is_reach_installed() else {"ok": False, "installed": False}
             print(
@@ -681,6 +836,8 @@ def main() -> None:
                         "ok": True,
                         "extension_bridge": bridge or {"connected": False},
                         "extension_dir": str(EXTENSION_DIR),
+                        "desktop_uia": {"daemon_running": bool(desk), "port": DEFAULT_DESKTOP_PORT, "supported": os.name == "nt"},
+                        "native_web_channels": sorted(NATIVE_CHANNELS),
                         "daemon": daemon or {"running": False, "port": DEFAULT_PORT},
                         "attached_cdp": attached or {"running": False, "port": DEFAULT_ATTACH_PORT},
                         "agent_reach": reach_data,
@@ -693,6 +850,13 @@ def main() -> None:
             print(f"[snaptab extension bridge] CONNECTED browsers={bridge.get('browsers')} (zero-prompt mode)")
         else:
             print(f"[snaptab extension bridge] LISTENING ws://127.0.0.1:{DEFAULT_BRIDGE_WS_PORT} (load unpacked: {EXTENSION_DIR})")
+        if desk:
+            print(f"[snaptab desktop uia] DAEMON RUNNING port={DEFAULT_DESKTOP_PORT} (zero-screenshot Windows UIA)")
+        elif os.name == "nt":
+            print(f"[snaptab desktop uia] READY direct mode (optional user-session daemon: `snaptab app daemon` on port {DEFAULT_DESKTOP_PORT})")
+        else:
+            print("[snaptab desktop uia] Windows-only (browser & web features active)")
+        print(f"[snaptab native web] BUILT-IN channels={', '.join(sorted(NATIVE_CHANNELS))} (0-RAM HTTP/API)")
         if daemon:
             print(f"[snaptab standalone] RUNNING port={DEFAULT_PORT} profile={daemon.get('profile')} channel={daemon.get('channel')} tabs={daemon.get('tabs')}")
         else:
@@ -701,25 +865,45 @@ def main() -> None:
             print(f"[snaptab cdp] CONNECTED port={DEFAULT_ATTACH_PORT} cdp={attached.get('cdp_url')} tabs={attached.get('tabs')}")
         print("")
         if is_reach_installed():
-            reach_res = run_reach(["doctor", "--text"])
-            print(reach_res.get("text") or format_reach_compact(reach_res, max_chars=8000))
+            print("[agent-reach] INSTALLED (optional extra channels available via `snaptab reach`)")
         else:
-            print("[agent-reach] NOT INSTALLED")
+            print("[agent-reach] NOT INSTALLED (not required — built-in web engine handles core channels)")
         sys.exit(0)
 
     if args.cmd == "search":
+        from snaptab.web import NATIVE_CHANNELS, format_native_search, search_native
+
         parts = args.query_parts
-        if len(parts) >= 2 and parts[0].lower() in REACH_CHANNELS:
+        all_channels = NATIVE_CHANNELS | REACH_CHANNELS
+        if len(parts) >= 2 and parts[0].lower() in all_channels:
             channel = parts[0].lower()
             query = " ".join(parts[1:])
         else:
             channel = "web"
             query = " ".join(parts)
-        res = run_reach([channel, "search", query, "--limit", str(args.limit)])
+
+        if channel in NATIVE_CHANNELS:
+            res = search_native(channel, query, limit=args.limit)
+            if res.get("ok"):
+                if args.as_json:
+                    print(json.dumps(res, ensure_ascii=False))
+                else:
+                    print(format_native_search(res, max_chars=args.max_chars))
+                sys.exit(0)
+
+        if is_reach_installed():
+            res = run_reach([channel, "search", query, "--limit", str(args.limit)])
+            if args.as_json:
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_reach_compact(res, max_chars=args.max_chars))
+            sys.exit(0 if res.get("ok") else 1)
+
+        res = search_native("web", f"{channel} {query}" if channel != "web" else query, limit=args.limit)
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False))
         else:
-            print(format_reach_compact(res, max_chars=args.max_chars))
+            print(format_native_search(res, max_chars=args.max_chars))
         sys.exit(0 if res.get("ok") else 1)
 
     if args.cmd == "reach":
@@ -733,10 +917,10 @@ def main() -> None:
             print(format_reach_compact(res, max_chars=args.max_chars))
         sys.exit(0 if res.get("ok") else 1)
 
-    # In --attach mode (without explicit --cdp), prefer the zero-prompt Extension Bridge!
+    # In --attach mode (or Smart Tab-First `go` when extension is already connected), prefer the zero-prompt Extension Bridge!
     use_extension_bridge = False
-    if is_attach and not args.cdp:
-        bst = _ensure_bridge()
+    if (is_attach and not args.cdp) or args.cmd == "go":
+        bst = _bridge_status() if args.cmd == "go" and not is_attach else _ensure_bridge()
         if bst:
             browsers = bst.get("browsers") or []
             want_b = (args.attach_browser or "").lower()
@@ -744,7 +928,7 @@ def main() -> None:
                 want_b = "edge"
             if (want_b and want_b in browsers) or (not want_b and len(browsers) > 0):
                 use_extension_bridge = True
-            else:
+            elif is_attach:
                 # Give extension up to 6s to reconnect if bridge just started
                 for _ in range(24):
                     time.sleep(0.25)
@@ -755,25 +939,107 @@ def main() -> None:
                         break
 
     if args.cmd == "read":
-        if not args.browser and not is_attach and is_reach_installed():
-            res = run_reach(["read", args.url])
-            if args.as_json:
-                print(json.dumps(res, ensure_ascii=False))
-            else:
-                print(format_reach_compact(res, max_chars=args.max_chars))
-            sys.exit(0 if res.get("ok") else 1)
+        from snaptab.web import format_native_read, grep_lines, read_url_native, truncate_text
+
+        if not args.browser and not is_attach:
+            native_res = read_url_native(args.url, subtitles=bool(args.subtitles))
+            if native_res.get("ok"):
+                if args.as_json:
+                    print(json.dumps(native_res, ensure_ascii=False))
+                else:
+                    print(format_native_read(native_res, max_chars=args.max_chars, grep=args.grep, context=args.context))
+                sys.exit(0)
+            if native_res.get("blocked"):
+                # Respect anti-bot / human-verification gates: stop cleanly, never bypass.
+                if args.as_json:
+                    print(json.dumps(native_res, ensure_ascii=False))
+                else:
+                    print(format_native_read(native_res, max_chars=args.max_chars), file=sys.stderr)
+                sys.exit(1)
+            # If a live browser tab is connected, try reusing/opening via SnapTab Bridge
+            bst = _bridge_status()
+            if bst and bst.get("connected"):
+                use_extension_bridge = True
+            elif is_reach_installed():
+                reach_res = run_reach(["read", args.url])
+                if reach_res.get("ok"):
+                    if args.as_json:
+                        print(json.dumps(reach_res, ensure_ascii=False))
+                    else:
+                        txt = format_reach_compact(reach_res, max_chars=args.max_chars * 2)
+                        if args.grep:
+                            txt = grep_lines(txt, args.grep, context=args.context)
+                        print(truncate_text(txt, args.max_chars))
+                    sys.exit(0)
+
         if use_extension_bridge:
-            open_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "open", {"url": args.url}, browser=args.attach_browser)
+            open_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "go", {"target": args.url}, browser=args.attach_browser)
             if not open_res.get("ok"):
-                sys.exit(_print_result("open", open_res, args.as_json))
+                sys.exit(_print_result("go", open_res, args.as_json))
+            if args.grep:
+                g_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "grep", {"pattern": args.grep, "context": args.context}, browser=args.attach_browser)
+                sys.exit(_print_result("grep", g_res, args.as_json))
             text_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "text", {"max_chars": args.max_chars}, browser=args.attach_browser)
             sys.exit(_print_result("text", text_res, args.as_json))
+
         _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
         open_res = _post(port, "open", {"url": args.url, "wait_until": "domcontentloaded"})
         if not open_res.get("ok"):
             sys.exit(_print_result("open", open_res, args.as_json))
+        if args.grep:
+            g_res = _post(port, "grep", {"pattern": args.grep, "context": args.context})
+            sys.exit(_print_result("grep", g_res, args.as_json))
         text_res = _post(port, "text", {"max_chars": args.max_chars})
         sys.exit(_print_result("text", text_res, args.as_json))
+
+    # Handle mixed browser + desktop (`app.*`) steps in `run` and `macro run`
+    mixed_steps: list[dict[str, Any]] | None = None
+    if args.cmd == "run":
+        mixed_steps = _parse_steps_input(args.steps, args.file)
+    elif args.cmd == "macro" and args.macro_cmd == "run":
+        from snaptab.macros import load_macro, render_macro_steps
+
+        try:
+            mdata = load_macro(args.name)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+        vars_dict: dict[str, str] = {}
+        for pair in args.var:
+            if "=" not in pair:
+                print(f"ERROR: --var must be KEY=VALUE, got '{pair}'", file=sys.stderr)
+                sys.exit(1)
+            k, v = pair.split("=", 1)
+            vars_dict[k] = v
+        try:
+            mixed_steps = render_macro_steps(mdata["steps"], vars_dict)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    if mixed_steps is not None and any(str(s.get("op", "")).startswith("app.") for s in mixed_steps):
+        has_browser_steps = any(not str(s.get("op", "")).startswith("app.") for s in mixed_steps)
+        if has_browser_steps and not use_extension_bridge:
+            if is_attach and not args.cdp:
+                print("ERROR: SnapTab Bridge extension is not connected.", file=sys.stderr)
+                sys.exit(1)
+            _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
+        last_res: dict[str, Any] = {"ok": True}
+        completed = 0
+        for idx, step in enumerate(mixed_steps):
+            sop = str(step.get("op") or "")
+            sparams = {k: v for k, v in step.items() if k != "op"}
+            if sop.startswith("app."):
+                last_res = _desktop_exec(sop[4:], sparams)
+            elif use_extension_bridge:
+                last_res = _post(DEFAULT_BRIDGE_HTTP_PORT, sop, sparams, browser=args.attach_browser)
+            else:
+                last_res = _post(port, sop, sparams)
+            completed += 1
+            if not last_res.get("ok", True):
+                err_res = {"ok": False, "failed_step": idx, "step": step, **last_res}
+                sys.exit(_print_result("run", err_res, args.as_json))
+        sys.exit(_print_result("run", {"ok": True, "steps_completed": completed, "last": last_res}, args.as_json))
 
     if not use_extension_bridge:
         if is_attach and not args.cdp:
@@ -792,6 +1058,15 @@ def main() -> None:
     params: dict[str, Any] = {}
     if args.cmd == "open":
         params = {"url": args.url, "snap": args.snap, "limit": args.limit, "wait_until": args.wait_until}
+    elif args.cmd == "go":
+        params = {"target": args.target, "snap": args.snap, "limit": args.limit}
+    elif args.cmd == "fetch":
+        hdrs: dict[str, str] = {}
+        for h in args.header:
+            if ":" in h:
+                k, v = h.split(":", 1)
+                hdrs[k.strip()] = v.strip()
+        params = {"url": args.url, "method": args.method, "headers": hdrs, "body": args.body, "max_chars": args.max_chars}
     elif args.cmd == "snap":
         params = {
             "limit": args.limit,
@@ -843,29 +1118,8 @@ def main() -> None:
         params = {"ms": args.ms, "selector": args.selector}
     elif args.cmd == "eval":
         params = {"js": args.js}
-    elif args.cmd == "run":
-        params = {"steps": _parse_steps_input(args.steps, args.file)}
-    elif args.cmd == "macro" and args.macro_cmd == "run":
-        from snaptab.macros import load_macro, render_macro_steps
-
-        try:
-            mdata = load_macro(args.name)
-        except (FileNotFoundError, ValueError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            sys.exit(1)
-        vars_dict: dict[str, str] = {}
-        for pair in args.var:
-            if "=" not in pair:
-                print(f"ERROR: --var must be KEY=VALUE, got '{pair}'", file=sys.stderr)
-                sys.exit(1)
-            k, v = pair.split("=", 1)
-            vars_dict[k] = v
-        try:
-            rendered = render_macro_steps(mdata["steps"], vars_dict)
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            sys.exit(1)
-        params = {"steps": rendered}
+    elif args.cmd in ("run", "macro"):
+        params = {"steps": mixed_steps or []}
     elif args.cmd == "tab":
         params = {"index": args.index, "snap": args.snap, "diff": args.diff}
     elif args.cmd == "newtab":

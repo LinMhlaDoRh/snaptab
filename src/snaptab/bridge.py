@@ -115,7 +115,7 @@ class ExtensionBridge:
                 self.last_snaps[tab_key] = res
                 if want_diff:
                     res = compute_snap_diff(prev, res)
-            elif op == "open" and params.get("snap") and isinstance(res.get("snap"), dict) and res["snap"].get("ok"):
+            elif op in ("open", "go") and params.get("snap") and isinstance(res.get("snap"), dict) and res["snap"].get("ok"):
                 tab_key = f"{name}:{res['snap'].get('tab_id', 'default')}"
                 self.last_snaps[tab_key] = res["snap"]
             elif (want_diff or want_snap) and res.get("ok"):
