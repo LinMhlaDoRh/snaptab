@@ -1,0 +1,207 @@
+"""Local WebSocket + HTTP bridge daemon for the SnapTab MV3 Chrome/Edge/Brave extension.
+
+Zero CDP prompts, zero automation banners: the browser extension connects outbound to
+ws://127.0.0.1:19226, and the snaptab CLI sends commands to http://127.0.0.1:19225.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+from websockets.asyncio.server import ServerConnection, serve
+
+from snaptab.config import DEFAULT_BRIDGE_HTTP_PORT, DEFAULT_BRIDGE_WS_PORT
+from snaptab.dom import compute_snap_diff
+
+
+class ExtensionBridge:
+    def __init__(self) -> None:
+        self.clients: dict[str, ServerConnection] = {}  # browser_name -> ws
+        self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.last_snaps: dict[str, dict[str, Any]] = {}  # f"{browser_name}:{tab_id}" -> last snap
+        self.stop_event = asyncio.Event()
+
+    async def ws_handler(self, ws: ServerConnection) -> None:
+        browser_name = "chrome"
+        try:
+            async for raw in ws:
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                mtype = msg.get("type")
+                if mtype == "hello":
+                    browser_name = str(msg.get("browser") or "chrome").lower()
+                    self.clients[browser_name] = ws
+                    continue
+                if mtype in ("heartbeat", "pong"):
+                    continue
+                req_id = msg.get("id")
+                if req_id and req_id in self.pending:
+                    fut = self.pending.pop(req_id)
+                    if not fut.done():
+                        fut.set_result(msg)
+        except Exception:
+            pass
+        finally:
+            if self.clients.get(browser_name) is ws:
+                self.clients.pop(browser_name, None)
+
+    def _pick_client(self, browser: str | None) -> tuple[str | None, ServerConnection | None]:
+        if browser:
+            b = browser.lower()
+            if b == "msedge":
+                b = "edge"
+            ws = self.clients.get(b)
+            return (b, ws) if ws is not None else (None, None)
+        for name in ("chrome", "edge", "brave"):
+            if name in self.clients:
+                return name, self.clients[name]
+        if self.clients:
+            name = next(iter(self.clients))
+            return name, self.clients[name]
+        return None, None
+
+    async def dispatch(self, op: str, params: dict[str, Any], browser: str | None = None) -> dict[str, Any]:
+        if op == "bridge_status":
+            return {
+                "ok": True,
+                "bridge": True,
+                "browsers": sorted(self.clients.keys()),
+                "connected": len(self.clients) > 0,
+            }
+        if op == "stop":
+            self.stop_event.set()
+            return {"ok": True, "message": "bridge stopping"}
+
+        name, ws = self._pick_client(browser)
+        if ws is None:
+            want = f" ({browser})" if browser else ""
+            return {
+                "ok": False,
+                "code": "NO_EXTENSION",
+                "error": f"No SnapTab Bridge extension connected{want}. Connected browsers: {sorted(self.clients.keys())}",
+            }
+
+        req_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self.pending[req_id] = fut
+        want_diff = bool(params.get("diff"))
+        want_snap = bool(params.get("snap")) and op in ("click", "fill", "type", "select", "press", "tab")
+        try:
+            await ws.send(json.dumps({"id": req_id, "op": op, "params": params}, ensure_ascii=False))
+            res = await asyncio.wait_for(fut, timeout=35.0)
+            res.pop("id", None)
+            if op == "ping":
+                res["browser"] = name
+                res["browsers"] = sorted(self.clients.keys())
+            elif op == "screenshot" and res.get("ok") and res.get("data_url"):
+                data_url = str(res.pop("data_url"))
+                b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+                out_path = Path(params["path"]).expanduser().resolve()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(base64.b64decode(b64))
+                res["path"] = str(out_path)
+            elif op == "snap" and res.get("ok"):
+                tab_key = f"{name}:{res.get('tab_id', 'default')}"
+                prev = self.last_snaps.get(tab_key)
+                self.last_snaps[tab_key] = res
+                if want_diff:
+                    res = compute_snap_diff(prev, res)
+            elif op == "open" and params.get("snap") and isinstance(res.get("snap"), dict) and res["snap"].get("ok"):
+                tab_key = f"{name}:{res['snap'].get('tab_id', 'default')}"
+                self.last_snaps[tab_key] = res["snap"]
+            elif (want_diff or want_snap) and res.get("ok"):
+                snap_res = await self.dispatch(
+                    "snap",
+                    {
+                        "limit": int(params.get("limit", 50)),
+                        "diff": want_diff,
+                        "hrefs": bool(params.get("hrefs", False)),
+                        "match": params.get("match"),
+                        "only": params.get("only"),
+                    },
+                    browser=name,
+                )
+                if snap_res.get("ok"):
+                    res["snap"] = snap_res
+            return res
+        except asyncio.TimeoutError:
+            self.pending.pop(req_id, None)
+            return {"ok": False, "error": f"Timed out waiting for {name} extension response"}
+        except Exception as exc:
+            self.pending.pop(req_id, None)
+            if self.clients.get(name or "") is ws:
+                self.clients.pop(name or "", None)
+            return {"ok": False, "error": f"Extension bridge error: {exc}"}
+
+    async def http_handler(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+            headers_text = head.decode("utf-8", errors="replace")
+            content_length = 0
+            for line in headers_text.splitlines()[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        content_length = int(v.strip())
+            body = await asyncio.wait_for(reader.readexactly(content_length), timeout=10.0) if content_length else b"{}"
+            payload = json.loads(body.decode("utf-8") or "{}")
+            op = payload.get("op", "")
+            params = payload.get("params", {})
+            browser = payload.get("browser")
+            res = await self.dispatch(op, params, browser=browser)
+            out = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + out
+            )
+            writer.write(resp)
+            await writer.drain()
+        except Exception as exc:
+            out = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+            writer.write(
+                b"HTTP/1.1 500 Internal Server Error\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + out
+            )
+            try:
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+async def _serve(http_port: int, ws_port: int) -> None:
+    bridge = ExtensionBridge()
+    http_server = await asyncio.start_server(bridge.http_handler, "127.0.0.1", http_port)
+    async with serve(bridge.ws_handler, "127.0.0.1", ws_port, ping_interval=20, ping_timeout=20):
+        async with http_server:
+            await bridge.stop_event.wait()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="snaptab extension bridge daemon")
+    parser.add_argument("--http-port", type=int, default=DEFAULT_BRIDGE_HTTP_PORT)
+    parser.add_argument("--ws-port", type=int, default=DEFAULT_BRIDGE_WS_PORT)
+    args = parser.parse_args()
+    asyncio.run(_serve(args.http_port, args.ws_port))
+
+
+if __name__ == "__main__":
+    main()

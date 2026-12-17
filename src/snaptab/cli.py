@@ -1,0 +1,887 @@
+"""Token-efficient CLI client for snaptab."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from snaptab import __version__
+from snaptab.config import (
+    DEFAULT_ATTACH_PORT,
+    DEFAULT_BRIDGE_HTTP_PORT,
+    DEFAULT_BRIDGE_WS_PORT,
+    DEFAULT_PORT,
+    DEFAULT_PROFILE,
+    EXTENSION_DIR,
+    discover_cdp_url,
+)
+from snaptab.reach import (
+    REACH_CHANNELS,
+    format_reach_compact,
+    is_reach_installed,
+    run_reach,
+)
+
+
+def _post(
+    port: int,
+    op: str,
+    params: dict[str, Any],
+    timeout: float = 60.0,
+    browser: str | None = None,
+) -> dict[str, Any]:
+    url = f"http://127.0.0.1:{port}/"
+    payload: dict[str, Any] = {"op": op, "params": params}
+    if browser:
+        payload["browser"] = browser
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(body)
+        except Exception:
+            return {"ok": False, "error": f"HTTP {exc.code}: {body}"}
+
+
+def _bridge_status() -> dict[str, Any] | None:
+    try:
+        res = _post(DEFAULT_BRIDGE_HTTP_PORT, "bridge_status", {}, timeout=1.0)
+        return res if res.get("ok") else None
+    except Exception:
+        return None
+
+
+def _ensure_bridge() -> dict[str, Any] | None:
+    st = _bridge_status()
+    if st:
+        return st
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "snaptab.bridge",
+        "--http-port",
+        str(DEFAULT_BRIDGE_HTTP_PORT),
+        "--ws-port",
+        str(DEFAULT_BRIDGE_WS_PORT),
+    ]
+    log_dir = Path.home() / ".snaptab"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with open(log_dir / "bridge.log", "wb") as log_file:
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_file,
+            "stderr": log_file,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            base_flags = 0x00000008 | 0x08000000 | 0x00000200
+            try:
+                subprocess.Popen(cmd, creationflags=base_flags | 0x01000000, **popen_kwargs)
+            except OSError:
+                subprocess.Popen(cmd, creationflags=base_flags, **popen_kwargs)
+        else:
+            subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        st = _bridge_status()
+        if st:
+            return st
+        time.sleep(0.2)
+    return None
+
+
+def _is_running(port: int) -> dict[str, Any] | None:
+    try:
+        res = _post(port, "ping", {}, timeout=1.5)
+        return res if res.get("ok") else None
+    except Exception:
+        return None
+
+
+def _ensure_daemon(
+    port: int,
+    profile: str,
+    headed: bool,
+    channel: str | None,
+    cdp_url: str | None = None,
+) -> None:
+    running = _is_running(port)
+    if running:
+        if cdp_url and running.get("cdp_url") != cdp_url:
+            try:
+                _post(port, "stop", {}, timeout=3.0)
+                time.sleep(0.3)
+            except Exception:
+                pass
+        else:
+            return
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "snaptab.daemon",
+        "--port",
+        str(port),
+        "--profile",
+        profile,
+    ]
+    if headed:
+        cmd.append("--headed")
+    if channel:
+        cmd.extend(["--channel", channel])
+    if cdp_url:
+        cmd.extend(["--cdp", cdp_url, "--idle-timeout", "0"])
+
+    log_dir = Path.home() / ".snaptab"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"daemon-{port}.log"
+    # Truncate old log so errors shown on failure are always from this launch
+    with open(log_path, "wb") as log_file:
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_file,
+            "stderr": log_file,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            DETACHED_PROCESS = 0x00000008
+            CREATE_NO_WINDOW = 0x08000000
+            CREATE_NEW_PROCESS_GROUP = 0x00000200
+            popen_kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    deadline = time.monotonic() + (65.0 if cdp_url else 20.0)
+    while time.monotonic() < deadline:
+        if _is_running(port):
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.25)
+
+    log_tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-1000:]
+    if cdp_url:
+        print(
+            f"ERROR: Could not attach to your open browser at {cdp_url}.\n"
+            "Make sure remote debugging is enabled:\n"
+            "  - Chrome 136+: open chrome://inspect/#remote-debugging and enable 'Allow remote debugging'\n"
+            "  - Edge / Brave / Chrome: launch with --remote-debugging-port=9222\n"
+            f"Details: {log_tail}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    raise RuntimeError(f"snaptab daemon failed to start on port {port}.\n{log_tail}")
+
+
+TAG_SHORT = {"button": "btn", "input": "in", "textarea": "ta", "select": "sel"}
+
+
+def _short_url(url: str, max_len: int = 70) -> str:
+    if not url:
+        return ""
+    try:
+        p = urllib.parse.urlparse(url)
+        if p.scheme in ("http", "https"):
+            base = f"{p.netloc}{p.path}".rstrip("/")
+            if p.query and len(base) < max_len - 8:
+                base += "?..."
+            return base if len(base) <= max_len else base[: max_len - 1] + "…"
+    except Exception:
+        pass
+    return url if len(url) <= max_len else url[: max_len - 1] + "…"
+
+
+def _short_text(s: str, max_len: int = 55) -> str:
+    s = (s or "").replace("\n", " ").strip()
+    return s if len(s) <= max_len else s[: max_len - 1] + "…"
+
+
+def _format_snap(data: dict[str, Any]) -> str:
+    if data.get("diff"):
+        hdr = f"DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}) | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
+    else:
+        hdr = f"{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}"
+    lines = [hdr]
+    for item in data.get("items", []):
+        ref = item["ref"]
+        tag = TAG_SHORT.get(item["tag"], item["tag"])
+        kind = f"{tag}[{item['type']}]" if item.get("type") else tag
+        if item.get("role"):
+            kind += f"({item['role']})"
+        parts = [f"[{ref}]", kind]
+        if item.get("label"):
+            parts.append(f'"{item["label"]}"')
+        if item.get("placeholder"):
+            parts.append(f'ph="{item["placeholder"]}"')
+        if item.get("value"):
+            parts.append(f'val="{item["value"]}"')
+        if "checked" in item:
+            parts.append("chk" if item["checked"] else "unchk")
+        if item.get("disabled"):
+            parts.append("dis")
+        if item.get("href"):
+            parts.append(f"->{item['href']}")
+        lines.append(" ".join(parts))
+    return "\n".join(lines)
+
+
+def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool = False) -> int:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if not res.get("ok"):
+        print(f"ERROR: {res.get('error', 'unknown error')}", file=sys.stderr)
+        return 1
+
+    if op == "snap":
+        print(_format_snap(res))
+    elif op == "open":
+        if "snap" in res:
+            print(_format_snap(res["snap"]))
+        else:
+            print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
+    elif op == "text":
+        print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
+        print("---")
+        print(res.get("text", ""))
+    elif op == "grep":
+        print(
+            f"GREP {res.get('matches_shown', 0)}/{res.get('total_matches', 0)} "
+            f"(lines={res.get('total_lines', 0)}) | {_short_text(res.get('title', ''), 50)} | {_short_url(res.get('url', ''), 60)}"
+        )
+        for line in res.get("lines", []):
+            print(line)
+    elif op == "forms":
+        print(f"FORMS {res.get('shown', 0)} field(s) | {_short_text(res.get('title', ''), 50)} | {_short_url(res.get('url', ''), 60)}")
+        for f in res.get("fields", []):
+            kind = f"{TAG_SHORT.get(f['tag'], f['tag'])}"
+            if f.get("type"):
+                kind += f"[{f['type']}]"
+            parts = [f"[{f['ref']}]", kind]
+            if f.get("name"):
+                parts.append(f"name={f['name']}")
+            if f.get("label"):
+                parts.append(f'"{f["label"]}"')
+            elif f.get("placeholder"):
+                parts.append(f'ph="{f["placeholder"]}"')
+            if f.get("required"):
+                parts.append("req")
+            if "checked" in f:
+                parts.append("chk" if f["checked"] else "unchk")
+            elif f.get("value"):
+                parts.append(f'val="{f["value"]}"')
+            if f.get("options"):
+                opts = ",".join(f"{o['value']}:{o['text']}" for o in f["options"][:8])
+                parts.append(f"opts=[{opts}]")
+            print(" ".join(parts))
+    elif op == "tables":
+        print(f"TABLES {res.get('shown', 0)} | {_short_text(res.get('title', ''), 50)} | {_short_url(res.get('url', ''), 60)}")
+        for t in res.get("tables", []):
+            print(f"-- Table {t['index']} ({t['total_rows']} rows) --")
+            for row in t.get("rows", []):
+                print(" | ".join(row))
+    elif op == "tabs":
+        active = res.get("active", 0)
+        for t in res.get("tabs", []):
+            mark = "*" if t["index"] == active else " "
+            title = t["title"] if full_urls else _short_text(t["title"], 50)
+            url = t["url"] if full_urls else _short_url(t["url"], 65)
+            print(f"{mark} [{t['index']}] {title} | {url}")
+    elif op == "eval":
+        val = res.get("result")
+        if isinstance(val, (dict, list)):
+            print(json.dumps(val, ensure_ascii=False))
+        else:
+            print(val)
+    elif op == "run":
+        last = res.get("last", {})
+        print(f"Done ({res.get('steps_completed', 0)} steps).")
+        if "items" in last:
+            print(_format_snap(last))
+        elif "lines" in last:
+            _print_result("grep", {"ok": True, **last}, False, full_urls=full_urls)
+        elif "fields" in last:
+            _print_result("forms", {"ok": True, **last}, False, full_urls=full_urls)
+        elif "tables" in last:
+            _print_result("tables", {"ok": True, **last}, False, full_urls=full_urls)
+        elif "text" in last:
+            print(f"{_short_text(last.get('title', ''), 60)} | {_short_url(last.get('url', ''), 75)}")
+            print("---")
+            print(last.get("text", ""))
+        elif "result" in last:
+            val = last.get("result")
+            print(json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else val)
+        else:
+            if last.get("url"):
+                print(f"{_short_text(last.get('title', ''), 60)} | {_short_url(last.get('url', ''), 75)}")
+    elif op == "status":
+        print(
+            f"RUNNING port={res.get('port')} profile={res.get('profile')} "
+            f"channel={res.get('channel')} headed={res.get('headed')} "
+            f"tabs={res.get('tabs')} url={_short_url(res.get('url', ''), 60)}"
+        )
+    else:
+        if "snap" in res:
+            print(_format_snap(res["snap"]))
+        else:
+            summary = {k: v for k, v in res.items() if k != "ok"}
+            if "url" in summary and not full_urls:
+                summary["url"] = _short_url(str(summary["url"]), 75)
+            print("OK" + (f" {json.dumps(summary, ensure_ascii=False)}" if summary else ""))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="snaptab",
+        description="Near-zero-token live & headless browser controller for AI agents.",
+    )
+    p.add_argument("-V", "--version", action="version", version=f"snaptab {__version__}")
+    p.add_argument("--port", type=int, default=None, help=f"Daemon port (default: {DEFAULT_PORT}, or {DEFAULT_ATTACH_PORT} with --attach)")
+    p.add_argument("--profile", default=DEFAULT_PROFILE, help="Browser profile name (default: default)")
+    p.add_argument("--headed", action="store_true", help="Launch visible browser window (when starting daemon)")
+    p.add_argument("--channel", default=None, help="Browser channel: chrome, msedge, or omit for auto")
+    p.add_argument("--attach", action="store_true", help="Attach to your already-open Chrome/Edge/Brave browser via SnapTab Bridge")
+    p.add_argument("--browser", dest="attach_browser", default=None, choices=["chrome", "edge", "msedge", "brave"], help="Which open browser to attach to when multiple are open (auto-detects if omitted)")
+    p.add_argument("--cdp", default=None, help="Explicit CDP URL (e.g. http://127.0.0.1:9222); implies --attach")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Output raw JSON")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("open", help="Navigate to a URL")
+    sp.add_argument("url")
+    sp.add_argument("--snap", action="store_true", help="Also return compact interactive snapshot")
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--wait-until", default="domcontentloaded", choices=["domcontentloaded", "load", "networkidle"])
+
+    sp = sub.add_parser("snap", help="List visible interactive elements with @ref IDs")
+    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--selector", default=None)
+    sp.add_argument("--viewport-only", action="store_true")
+    sp.add_argument("--diff", action="store_true", help="Return only added/changed elements since last snap")
+    sp.add_argument("--hrefs", action="store_true", help="Include link href URLs (omitted by default to save tokens)")
+    sp.add_argument("--match", default=None, help="Filter elements by case-insensitive substring or regex")
+    sp.add_argument("--only", default=None, choices=["inputs", "buttons", "links"], help="Filter element category")
+
+    sp = sub.add_parser("text", help="Extract clean readable page text")
+    sp.add_argument("--max-chars", type=int, default=3500)
+    sp.add_argument("--selector", default=None)
+
+    sp = sub.add_parser("grep", help="Search page text in-browser and return only matching lines")
+    sp.add_argument("pattern", help="Substring or regex pattern")
+    sp.add_argument("--context", type=int, default=0, help="Lines of surrounding context")
+    sp.add_argument("--max-matches", type=int, default=20)
+    sp.add_argument("--selector", default=None)
+
+    sub.add_parser("forms", help="Extract visible form fields with @ref IDs and options")
+
+    sp = sub.add_parser("tables", help="Extract visible HTML tables in compact rows")
+    sp.add_argument("--max-tables", type=int, default=5)
+    sp.add_argument("--max-rows", type=int, default=30)
+
+    sp = sub.add_parser("click", help="Click element by @ref number or CSS/text= selector")
+    sp.add_argument("target")
+    sp.add_argument("--wait-ms", type=int, default=0)
+    sp.add_argument("--diff", action="store_true", help="Return only changed elements after clicking")
+    sp.add_argument("--snap", action="store_true", help="Return full compact snap after clicking")
+
+    sp = sub.add_parser("hover", help="Hover over element by @ref number or selector")
+    sp.add_argument("target")
+
+    sp = sub.add_parser("fill", help="Fill an input/editor by @ref number or selector")
+    sp.add_argument("target")
+    sp.add_argument("text")
+    sp.add_argument("--submit", action="store_true", help="Press Enter after filling")
+    sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--snap", action="store_true")
+
+    sp = sub.add_parser("type", help="Type text keystroke-by-keystroke into a target or focused element")
+    sp.add_argument("target", nargs="?", default=None, help="@ref or selector (omit to type into focused element)")
+    sp.add_argument("text")
+    sp.add_argument("--delay-ms", type=int, default=20)
+    sp.add_argument("--clear", action="store_true", help="Select-all and clear before typing")
+    sp.add_argument("--submit", action="store_true", help="Press Enter after typing")
+    sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--snap", action="store_true")
+
+    sub.add_parser("back", help="Navigate back in tab history")
+    sub.add_parser("forward", help="Navigate forward in tab history")
+    sub.add_parser("reload", help="Reload active tab")
+
+    sp = sub.add_parser("press", help="Press a keyboard key (e.g. Enter, Escape, Tab)")
+    sp.add_argument("key")
+    sp.add_argument("--target", default=None)
+    sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--snap", action="store_true")
+
+    sp = sub.add_parser("select", help="Select dropdown option by value")
+    sp.add_argument("target")
+    sp.add_argument("value")
+    sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--snap", action="store_true")
+
+    sp = sub.add_parser("scroll", help="Scroll page")
+    sp.add_argument("direction", nargs="?", default="down", choices=["down", "up", "top", "bottom"])
+    sp.add_argument("--px", type=int, default=800)
+
+    sp = sub.add_parser("wait", help="Wait for selector or milliseconds")
+    sp.add_argument("--ms", type=int, default=1000)
+    sp.add_argument("--selector", default=None)
+
+    sp = sub.add_parser("eval", help="Evaluate JavaScript expression on page")
+    sp.add_argument("js")
+
+    sp = sub.add_parser("run", help="Run multiple steps in a single command (JSON array)")
+    sp.add_argument("--steps", default=None, help="JSON list of step objects (or read from stdin if omitted)")
+    sp.add_argument("--file", default=None, help="Path to JSON file containing steps")
+
+    sp = sub.add_parser("macro", help="Save and replay zero-token reusable workflows")
+    macro_sub = sp.add_subparsers(dest="macro_cmd", required=True)
+    msp = macro_sub.add_parser("save", help="Save a reusable macro")
+    msp.add_argument("name")
+    msp.add_argument("--steps", default=None, help="JSON list of steps (or read from stdin)")
+    msp.add_argument("--file", default=None, help="Path to JSON file containing steps")
+    msp.add_argument("--desc", default="", help="Short description")
+    msp = macro_sub.add_parser("run", help="Execute a saved macro")
+    msp.add_argument("name")
+    msp.add_argument("--var", action="append", default=[], help="Variable substitution key=value")
+    macro_sub.add_parser("list", help="List saved macros")
+    msp = macro_sub.add_parser("show", help="Show macro steps")
+    msp.add_argument("name")
+    msp = macro_sub.add_parser("delete", help="Delete a saved macro")
+    msp.add_argument("name")
+
+    sub.add_parser("setup", help="Install extension, global skills/rules, and start bridge")
+
+    sp = sub.add_parser("tabs", help="List open tabs (compact URLs by default)")
+    sp.add_argument("--full", action="store_true", help="Show full untruncated tab titles and URLs")
+
+    sp = sub.add_parser("tab", help="Switch active tab by index or title/URL keyword")
+    sp.add_argument("index")
+    sp.add_argument("--snap", action="store_true", help="Also return compact interactive snapshot of the switched tab")
+    sp.add_argument("--diff", action="store_true")
+
+    sp = sub.add_parser("newtab", help="Open a new tab")
+    sp.add_argument("url", nargs="?", default=None)
+
+    sp = sub.add_parser("closetab", help="Close active or indexed tab")
+    sp.add_argument("index", nargs="?", type=int, default=None)
+
+    sp = sub.add_parser("screenshot", help="Save a screenshot to disk (not printed inline)")
+    sp.add_argument("path")
+    sp.add_argument("--full-page", action="store_true")
+
+    sub.add_parser("status", help="Check daemon status")
+    sub.add_parser("stop", help="Stop background browser daemon")
+
+    # Unified Agent Reach commands
+    sp = sub.add_parser("read", help="Smart read: uses agent-reach for platforms/clean read, or --browser for live JS")
+    sp.add_argument("url")
+    sp.add_argument("--max-chars", type=int, default=6000)
+    sp.add_argument("--browser", action="store_true", help="Force live browser rendering instead of agent-reach")
+
+    sp = sub.add_parser("search", help="Search web or a specific platform via agent-reach (e.g. search github 'query' or search 'query')")
+    sp.add_argument("query_parts", nargs="+", help="[channel] <query>")
+    sp.add_argument("--limit", type=int, default=5)
+    sp.add_argument("--max-chars", type=int, default=6000)
+
+    sp = sub.add_parser("reach", help="Pass any command directly to agent-reach with compact output")
+    sp.add_argument("reach_args", nargs=argparse.REMAINDER)
+    sp.add_argument("--max-chars", type=int, default=6000)
+
+    sub.add_parser("doctor", help="Show unified status of snaptab daemon and all agent-reach channels")
+
+    return p
+
+
+def _parse_steps_input(steps_str: str | None, file_path: str | None) -> list[dict[str, Any]]:
+    if file_path:
+        raw = Path(file_path).read_text(encoding="utf-8")
+    elif steps_str:
+        raw = steps_str
+    else:
+        raw = sys.stdin.read()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(
+            f"ERROR: Invalid JSON for steps ({exc}). On Windows PowerShell, pipe JSON via stdin instead of single-quoted args.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not isinstance(data, list):
+        print("ERROR: steps must be a JSON list.", file=sys.stderr)
+        sys.exit(1)
+    return data
+
+
+def main() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    parser = build_parser()
+    args = parser.parse_args()
+
+    is_attach = bool(args.attach or args.cdp or args.attach_browser)
+    port = args.port if args.port is not None else (DEFAULT_ATTACH_PORT if is_attach else DEFAULT_PORT)
+    cdp_url = discover_cdp_url(args.cdp, browser=args.attach_browser) if is_attach else None
+
+    if args.cmd == "status":
+        if is_attach and not args.cdp:
+            bst = _ensure_bridge()
+            if bst and not bst.get("connected"):
+                for _ in range(12):
+                    time.sleep(0.25)
+                    bst = _bridge_status() or bst
+                    if bst.get("connected"):
+                        break
+            if bst and bst.get("connected"):
+                if args.as_json:
+                    print(json.dumps(bst, ensure_ascii=False))
+                else:
+                    print(f"CONNECTED (EXTENSION BRIDGE) browsers={bst.get('browsers')} http={DEFAULT_BRIDGE_HTTP_PORT} ws={DEFAULT_BRIDGE_WS_PORT}")
+                sys.exit(0)
+            if bst:
+                if args.as_json:
+                    print(json.dumps(bst, ensure_ascii=False))
+                else:
+                    print(f"LISTENING (EXTENSION BRIDGE) browsers=[] http={DEFAULT_BRIDGE_HTTP_PORT} ws={DEFAULT_BRIDGE_WS_PORT}")
+                sys.exit(0)
+        res = _is_running(port)
+        if not res:
+            if args.as_json:
+                print(json.dumps({"ok": False, "running": False, "port": port, "attach": is_attach}))
+            else:
+                mode = "ATTACHED" if is_attach else "STANDALONE"
+                print(f"STOPPED ({mode}) port={port}")
+            sys.exit(0)
+        res["port"] = port
+        sys.exit(_print_result("status", res, args.as_json))
+
+    if args.cmd == "stop":
+        stopped: list[str] = []
+        if is_attach and not args.cdp and _bridge_status():
+            res_b = _post(DEFAULT_BRIDGE_HTTP_PORT, "stop", {}, timeout=5.0)
+            if res_b.get("ok"):
+                stopped.append("extension-bridge")
+        if _is_running(port):
+            res_d = _post(port, "stop", {}, timeout=5.0)
+            if res_d.get("ok"):
+                stopped.append(f"daemon:{port}")
+        if not stopped:
+            if args.as_json:
+                print(json.dumps({"ok": True, "stopped": [], "message": "Already stopped."}))
+            else:
+                print("Already stopped.")
+            sys.exit(0)
+        if args.as_json:
+            print(json.dumps({"ok": True, "stopped": stopped}))
+        else:
+            print(f"OK stopped: {', '.join(stopped)}")
+        sys.exit(0)
+
+    if args.cmd == "setup":
+        from snaptab.setup_cmd import run_setup
+
+        res = run_setup(ensure_bridge_fn=_ensure_bridge)
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print("snaptab setup complete.")
+            print(f"Extension folder: {res['extension_dir']}")
+            print(f"Skills installed: {len(res['skills'])} | Rules installed: {len(res['rules'])}")
+            br = res.get("bridge") or {}
+            if br.get("connected"):
+                print(f"Extension bridge: CONNECTED browsers={br.get('browsers')}")
+            else:
+                print(f"Extension bridge: LISTENING ws://127.0.0.1:{DEFAULT_BRIDGE_WS_PORT}")
+                print("Next (one-time in Chrome/Edge/Brave): open chrome://extensions -> Developer mode -> Load unpacked -> select the extension folder above.")
+        sys.exit(0)
+
+    if args.cmd == "macro" and args.macro_cmd != "run":
+        from snaptab.macros import delete_macro, list_macros, load_macro, save_macro
+
+        if args.macro_cmd == "save":
+            steps = _parse_steps_input(args.steps, args.file)
+            try:
+                path = save_macro(args.name, steps, description=args.desc)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if args.as_json:
+                print(json.dumps({"ok": True, "name": args.name, "path": str(path), "steps": len(steps)}))
+            else:
+                print(f"OK saved macro '{args.name}' ({len(steps)} steps) -> {path}")
+            sys.exit(0)
+        if args.macro_cmd == "list":
+            items = list_macros()
+            if args.as_json:
+                print(json.dumps({"ok": True, "macros": items}, ensure_ascii=False))
+            elif not items:
+                print("No saved macros.")
+            else:
+                for m in items:
+                    desc = f" — {m['description']}" if m.get("description") else ""
+                    print(f"- {m['name']} ({m['steps']} steps){desc}")
+            sys.exit(0)
+        if args.macro_cmd == "show":
+            try:
+                data = load_macro(args.name)
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            sys.exit(0)
+        if args.macro_cmd == "delete":
+            try:
+                removed = delete_macro(args.name)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if args.as_json:
+                print(json.dumps({"ok": removed, "name": args.name}))
+            else:
+                print(f"OK deleted '{args.name}'" if removed else f"Macro '{args.name}' not found.")
+            sys.exit(0 if removed else 1)
+
+    if args.cmd == "doctor":
+        daemon = _is_running(DEFAULT_PORT)
+        attached = _is_running(DEFAULT_ATTACH_PORT)
+        bridge = _ensure_bridge()
+        if args.as_json:
+            reach_data = run_reach(["doctor"]) if is_reach_installed() else {"ok": False, "installed": False}
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "extension_bridge": bridge or {"connected": False},
+                        "extension_dir": str(EXTENSION_DIR),
+                        "daemon": daemon or {"running": False, "port": DEFAULT_PORT},
+                        "attached_cdp": attached or {"running": False, "port": DEFAULT_ATTACH_PORT},
+                        "agent_reach": reach_data,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            sys.exit(0)
+        if bridge and bridge.get("connected"):
+            print(f"[snaptab extension bridge] CONNECTED browsers={bridge.get('browsers')} (zero-prompt mode)")
+        else:
+            print(f"[snaptab extension bridge] LISTENING ws://127.0.0.1:{DEFAULT_BRIDGE_WS_PORT} (load unpacked: {EXTENSION_DIR})")
+        if daemon:
+            print(f"[snaptab standalone] RUNNING port={DEFAULT_PORT} profile={daemon.get('profile')} channel={daemon.get('channel')} tabs={daemon.get('tabs')}")
+        else:
+            print(f"[snaptab standalone] STOPPED port={DEFAULT_PORT} (auto-starts on first browser command)")
+        if attached:
+            print(f"[snaptab cdp] CONNECTED port={DEFAULT_ATTACH_PORT} cdp={attached.get('cdp_url')} tabs={attached.get('tabs')}")
+        print("")
+        if is_reach_installed():
+            reach_res = run_reach(["doctor", "--text"])
+            print(reach_res.get("text") or format_reach_compact(reach_res, max_chars=8000))
+        else:
+            print("[agent-reach] NOT INSTALLED")
+        sys.exit(0)
+
+    if args.cmd == "search":
+        parts = args.query_parts
+        if len(parts) >= 2 and parts[0].lower() in REACH_CHANNELS:
+            channel = parts[0].lower()
+            query = " ".join(parts[1:])
+        else:
+            channel = "web"
+            query = " ".join(parts)
+        res = run_reach([channel, "search", query, "--limit", str(args.limit)])
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(format_reach_compact(res, max_chars=args.max_chars))
+        sys.exit(0 if res.get("ok") else 1)
+
+    if args.cmd == "reach":
+        r_args = list(args.reach_args)
+        if r_args and r_args[0] == "--":
+            r_args = r_args[1:]
+        res = run_reach(r_args)
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(format_reach_compact(res, max_chars=args.max_chars))
+        sys.exit(0 if res.get("ok") else 1)
+
+    # In --attach mode (without explicit --cdp), prefer the zero-prompt Extension Bridge!
+    use_extension_bridge = False
+    if is_attach and not args.cdp:
+        bst = _ensure_bridge()
+        if bst:
+            browsers = bst.get("browsers") or []
+            want_b = (args.attach_browser or "").lower()
+            if want_b == "msedge":
+                want_b = "edge"
+            if (want_b and want_b in browsers) or (not want_b and len(browsers) > 0):
+                use_extension_bridge = True
+            else:
+                # Give extension up to 6s to reconnect if bridge just started
+                for _ in range(24):
+                    time.sleep(0.25)
+                    bst = _bridge_status() or {}
+                    browsers = bst.get("browsers") or []
+                    if (want_b and want_b in browsers) or (not want_b and len(browsers) > 0):
+                        use_extension_bridge = True
+                        break
+
+    if args.cmd == "read":
+        if not args.browser and not is_attach and is_reach_installed():
+            res = run_reach(["read", args.url])
+            if args.as_json:
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(format_reach_compact(res, max_chars=args.max_chars))
+            sys.exit(0 if res.get("ok") else 1)
+        if use_extension_bridge:
+            open_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "open", {"url": args.url}, browser=args.attach_browser)
+            if not open_res.get("ok"):
+                sys.exit(_print_result("open", open_res, args.as_json))
+            text_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "text", {"max_chars": args.max_chars}, browser=args.attach_browser)
+            sys.exit(_print_result("text", text_res, args.as_json))
+        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
+        open_res = _post(port, "open", {"url": args.url, "wait_until": "domcontentloaded"})
+        if not open_res.get("ok"):
+            sys.exit(_print_result("open", open_res, args.as_json))
+        text_res = _post(port, "text", {"max_chars": args.max_chars})
+        sys.exit(_print_result("text", text_res, args.as_json))
+
+    if not use_extension_bridge:
+        if is_attach and not args.cdp:
+            print(
+                "ERROR: SnapTab Bridge extension is not connected yet.\n"
+                "One-time setup (zero prompts, works in Chrome / Edge / Brave):\n"
+                "  1. Open chrome://extensions (or edge://extensions)\n"
+                "  2. Turn on 'Developer mode' (top-right)\n"
+                f"  3. Click 'Load unpacked' and select: {EXTENSION_DIR}\n"
+                "(Or pass --cdp http://127.0.0.1:9222 to use raw CDP instead.)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
+
+    params: dict[str, Any] = {}
+    if args.cmd == "open":
+        params = {"url": args.url, "snap": args.snap, "limit": args.limit, "wait_until": args.wait_until}
+    elif args.cmd == "snap":
+        params = {
+            "limit": args.limit,
+            "selector": args.selector,
+            "viewport_only": args.viewport_only,
+            "diff": args.diff,
+            "hrefs": args.hrefs,
+            "match": args.match,
+            "only": args.only,
+        }
+    elif args.cmd == "text":
+        params = {"max_chars": args.max_chars, "selector": args.selector}
+    elif args.cmd == "grep":
+        params = {
+            "pattern": args.pattern,
+            "context": args.context,
+            "max_matches": args.max_matches,
+            "selector": args.selector,
+        }
+    elif args.cmd == "forms":
+        params = {}
+    elif args.cmd == "tables":
+        params = {"max_tables": args.max_tables, "max_rows": args.max_rows}
+    elif args.cmd == "click":
+        params = {"target": args.target, "wait_ms": args.wait_ms, "diff": args.diff, "snap": args.snap}
+    elif args.cmd == "hover":
+        params = {"target": args.target}
+    elif args.cmd == "fill":
+        params = {"target": args.target, "text": args.text, "submit": args.submit, "diff": args.diff, "snap": args.snap}
+    elif args.cmd == "type":
+        params = {
+            "target": args.target,
+            "text": args.text,
+            "delay_ms": args.delay_ms,
+            "clear": args.clear,
+            "submit": args.submit,
+            "diff": args.diff,
+            "snap": args.snap,
+        }
+    elif args.cmd in ("back", "forward", "reload"):
+        params = {}
+    elif args.cmd == "press":
+        params = {"key": args.key, "target": args.target, "diff": args.diff, "snap": args.snap}
+    elif args.cmd == "select":
+        params = {"target": args.target, "value": args.value, "diff": args.diff, "snap": args.snap}
+    elif args.cmd == "scroll":
+        params = {"direction": args.direction, "px": args.px}
+    elif args.cmd == "wait":
+        params = {"ms": args.ms, "selector": args.selector}
+    elif args.cmd == "eval":
+        params = {"js": args.js}
+    elif args.cmd == "run":
+        params = {"steps": _parse_steps_input(args.steps, args.file)}
+    elif args.cmd == "macro" and args.macro_cmd == "run":
+        from snaptab.macros import load_macro, render_macro_steps
+
+        try:
+            mdata = load_macro(args.name)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+        vars_dict: dict[str, str] = {}
+        for pair in args.var:
+            if "=" not in pair:
+                print(f"ERROR: --var must be KEY=VALUE, got '{pair}'", file=sys.stderr)
+                sys.exit(1)
+            k, v = pair.split("=", 1)
+            vars_dict[k] = v
+        try:
+            rendered = render_macro_steps(mdata["steps"], vars_dict)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+        params = {"steps": rendered}
+    elif args.cmd == "tab":
+        params = {"index": args.index, "snap": args.snap, "diff": args.diff}
+    elif args.cmd == "newtab":
+        params = {"url": args.url}
+    elif args.cmd == "closetab":
+        params = {"index": args.index}
+    elif args.cmd == "screenshot":
+        params = {"path": args.path, "full_page": args.full_page}
+
+    op_to_send = "run" if args.cmd == "macro" else args.cmd
+    if use_extension_bridge:
+        res = _post(DEFAULT_BRIDGE_HTTP_PORT, op_to_send, params, browser=args.attach_browser)
+    else:
+        res = _post(port, op_to_send, params)
+    sys.exit(_print_result(op_to_send, res, args.as_json, full_urls=bool(getattr(args, "full", False))))
+
+
+if __name__ == "__main__":
+    main()

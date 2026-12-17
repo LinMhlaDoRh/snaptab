@@ -1,0 +1,85 @@
+"""Zero-token reusable workflow macros stored in ~/.snaptab/macros."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from snaptab.config import STATE_DIR
+
+MACROS_DIR = STATE_DIR / "macros"
+_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_VAR_RE = re.compile(r"\{\{([a-zA-Z0-9_.-]+)\}\}")
+
+
+def _validate_name(name: str) -> str:
+    if not _NAME_RE.match(name):
+        raise ValueError(f"Invalid macro name '{name}'. Use only letters, digits, '-' and '_'.")
+    return name
+
+
+def _macro_path(name: str) -> Path:
+    return MACROS_DIR / f"{_validate_name(name)}.json"
+
+
+def save_macro(name: str, steps: list[dict[str, Any]], description: str = "") -> Path:
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Macro steps must be a non-empty JSON list.")
+    MACROS_DIR.mkdir(parents=True, exist_ok=True)
+    path = _macro_path(name)
+    payload = {"name": name, "description": description, "steps": steps}
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def list_macros() -> list[dict[str, Any]]:
+    if not MACROS_DIR.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(MACROS_DIR.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            out.append({
+                "name": data.get("name", p.stem),
+                "steps": len(data.get("steps", [])),
+                "description": data.get("description", ""),
+            })
+        except Exception:
+            out.append({"name": p.stem, "steps": 0, "description": "(invalid JSON)"})
+    return out
+
+
+def load_macro(name: str) -> dict[str, Any]:
+    path = _macro_path(name)
+    if not path.is_file():
+        raise FileNotFoundError(f"Macro '{name}' not found.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def delete_macro(name: str) -> bool:
+    path = _macro_path(name)
+    if not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+
+def _sub_obj(obj: Any, variables: dict[str, str]) -> Any:
+    if isinstance(obj, str):
+        def _rep(m: re.Match[str]) -> str:
+            key = m.group(1)
+            if key not in variables:
+                raise ValueError(f"Missing macro variable '{{{{{key}}}}}' (pass --var {key}=VALUE)")
+            return variables[key]
+        return _VAR_RE.sub(_rep, obj)
+    if isinstance(obj, list):
+        return [_sub_obj(item, variables) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _sub_obj(v, variables) for k, v in obj.items()}
+    return obj
+
+
+def render_macro_steps(steps: list[dict[str, Any]], variables: dict[str, str]) -> list[dict[str, Any]]:
+    return _sub_obj(steps, variables)

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install package and dev dependencies
+        run: uv pip install --system -e ".[dev]"
+      - name: Verify package syntax and bundled assets
+        run: |
+          python -m compileall -q src tests
+          test -f src/snaptab/extension/manifest.json
+          test -f src/snaptab/extension/background.js
+          test -f src/snaptab/skill/SKILL.md
+      - name: Run unit tests
+        run: pytest -v
+      - name: Smoke test CLI
+        run: |
+          snaptab --version
+          snaptab --help > /dev/null

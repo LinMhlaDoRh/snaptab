@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "snaptab"
+version = "0.2.0"
+description = "Near-zero-token CLI & MV3 browser extension for AI agents to control live Chrome/Edge/Brave tabs without CDP prompts or screenshots"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["ai", "agent", "browser", "automation", "cli", "playwright", "chrome-extension", "low-token"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "playwright>=1.49.0",
+    "websockets>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/LinMhlaDoRh/snaptab"
+Repository = "https://github.com/LinMhlaDoRh/snaptab"
+Issues = "https://github.com/LinMhlaDoRh/snaptab/issues"
+
+[project.scripts]
+snaptab = "snaptab.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/snaptab"]
+artifacts = [
+    "src/snaptab/extension/*",
+    "src/snaptab/skill/*",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/snaptab/**",
+    "docs/*",
+    "tests/*",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

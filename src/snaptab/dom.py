@@ -1,0 +1,402 @@
+"""Ultra-compact DOM extraction scripts and diffing helpers for minimal token usage."""
+
+from __future__ import annotations
+
+from typing import Any
+
+SNAP_JS = r"""
+(opts) => {
+  const limit = (opts && opts.limit) || 50;
+  const selector = (opts && opts.selector) || null;
+  const includeHrefs = !!(opts && opts.hrefs);
+  const only = (opts && opts.only) ? String(opts.only).toLowerCase() : null;
+  const matchRaw = (opts && opts.match) ? String(opts.match) : null;
+  let matchRe = null;
+  if (matchRaw) {
+    try { matchRe = new RegExp(matchRaw, 'i'); } catch (_) { matchRe = null; }
+  }
+  const root = selector ? document.querySelector(selector) : document;
+  if (!root) return { error: `Selector not found: ${selector}`, items: [] };
+
+  document.querySelectorAll('[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
+
+  const query = [
+    'a[href]',
+    'button',
+    'input:not([type="hidden"])',
+    'textarea',
+    'select',
+    '[role="button"]',
+    '[role="link"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
+    '[role="checkbox"]',
+    '[role="radio"]',
+    '[role="combobox"]',
+    '[role="textbox"]',
+    '[role="switch"]',
+    '[contenteditable="true"]'
+  ].join(',');
+
+  const nodes = Array.from(root.querySelectorAll(query));
+  const items = [];
+  const seen = new Set();
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+
+  const clean = (s, maxLen = 60) => {
+    if (!s) return '';
+    const t = String(s).replace(/\s+/g, ' ').trim();
+    return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
+  };
+
+  let ref = 0;
+  for (const el of nodes) {
+    if (items.length >= limit) break;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    const inView = rect.bottom >= 0 && rect.top <= vh * 2 && rect.right >= 0 && rect.left <= vw;
+    if (opts && opts.viewportOnly && !inView) continue;
+
+    const tag = el.tagName.toLowerCase();
+    const type = el.getAttribute('type') || '';
+    const role = el.getAttribute('role') || '';
+    const aria = el.getAttribute('aria-label') || el.getAttribute('title') || '';
+    const placeholder = el.getAttribute('placeholder') || '';
+    const text = clean(el.innerText || el.textContent || aria || el.getAttribute('alt') || '');
+    const label = text || clean(aria) || clean(placeholder);
+
+    const isInputLike = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+    const isInputRole = ['textbox', 'combobox', 'checkbox', 'radio', 'switch'].includes(role);
+    const isButtonLike = tag === 'button' || ['button', 'tab', 'menuitem'].includes(role) || (tag === 'input' && ['submit', 'button', 'reset'].includes(type));
+    const isLinkLike = tag === 'a' || role === 'link';
+
+    if (only === 'inputs' && !(isInputLike || isInputRole)) continue;
+    if (only === 'buttons' && !isButtonLike) continue;
+    if (only === 'links' && !isLinkLike) continue;
+
+    if (!label && !isInputLike) continue;
+
+    const hrefRaw = tag === 'a' ? (el.getAttribute('href') || '') : '';
+    const valRaw = (tag === 'input' || tag === 'textarea' || tag === 'select') && type !== 'password' ? (el.value || '') : '';
+    if (matchRaw) {
+      const hay = `${label} ${placeholder} ${valRaw} ${tag} ${role} ${hrefRaw}`;
+      const hit = matchRe ? matchRe.test(hay) : hay.toLowerCase().includes(matchRaw.toLowerCase());
+      if (!hit) continue;
+    }
+
+    const dedupKey = isInputLike ? '' : `${tag}|${role}|${label}`;
+    if (dedupKey && seen.has(dedupKey)) continue;
+    if (dedupKey) seen.add(dedupKey);
+
+    ref += 1;
+    el.setAttribute('data-st-ref', String(ref));
+
+    const item = { ref, tag };
+    if (type && type !== 'text') item.type = type;
+    if (role && role !== tag && role !== 'button' && role !== 'link') item.role = role;
+    if (label) item.label = label;
+    if (placeholder && placeholder !== label) item.placeholder = clean(placeholder, 40);
+    if (includeHrefs && tag === 'a') {
+      if (hrefRaw && !hrefRaw.startsWith('javascript:')) {
+        item.href = clean(hrefRaw, 80);
+      }
+    }
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      if (type === 'checkbox' || type === 'radio') {
+        item.checked = !!el.checked;
+      } else if (type !== 'password' && el.value) {
+        item.value = clean(el.value, 40);
+      }
+    }
+    if (el.disabled) item.disabled = true;
+    items.push(item);
+  }
+
+  return {
+    url: location.href,
+    title: clean(document.title, 80),
+    total_found: nodes.length,
+    shown: items.length,
+    items,
+  };
+}
+"""
+
+TEXT_JS = r"""
+(opts) => {
+  const maxChars = (opts && opts.maxChars) || 3500;
+  const selector = (opts && opts.selector) || null;
+  let root = selector ? document.querySelector(selector) : null;
+  if (!root && !selector) {
+    root = document.querySelector('main, article, [role="main"]') || document.body;
+  }
+  if (!root) {
+    return { error: `Selector not found: ${selector}`, url: location.href, title: document.title, text: '' };
+  }
+
+  const clone = root.cloneNode(true);
+  clone.querySelectorAll(
+    'script, style, noscript, svg, template, iframe, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], [aria-hidden="true"]'
+  ).forEach(el => el.remove());
+
+  const raw = (clone.innerText || clone.textContent || '');
+  const lines = [];
+  let prev = '';
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.replace(/\s+/g, ' ').trim();
+    if (t && t !== prev) {
+      lines.push(t);
+      prev = t;
+    }
+  }
+
+  let text = lines.join('\n');
+  const totalChars = text.length;
+  const truncated = totalChars > maxChars;
+  if (truncated) {
+    text = text.slice(0, maxChars) + `\n... [truncated ${maxChars}/${totalChars} chars]`;
+  }
+
+  return {
+    url: location.href,
+    title: (document.title || '').trim().slice(0, 80),
+    truncated,
+    chars: text.length,
+    text,
+  };
+}
+"""
+
+GREP_JS = r"""
+(opts) => {
+  const pattern = String((opts && opts.pattern) || '');
+  const context = Math.max(0, Number((opts && opts.context) || 0));
+  const maxMatches = Math.max(1, Number((opts && opts.maxMatches) || 20));
+  const selector = (opts && opts.selector) || null;
+  let root = selector ? document.querySelector(selector) : null;
+  if (!root && !selector) {
+    root = document.querySelector('main, article, [role="main"]') || document.body;
+  }
+  if (!root) {
+    return { error: `Selector not found: ${selector}`, url: location.href, title: document.title, lines: [] };
+  }
+
+  const clone = root.cloneNode(true);
+  clone.querySelectorAll(
+    'script, style, noscript, svg, template, iframe, nav, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"], [aria-hidden="true"]'
+  ).forEach(el => el.remove());
+
+  const raw = (clone.innerText || clone.textContent || '');
+  const allLines = [];
+  let prev = '';
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.replace(/\s+/g, ' ').trim();
+    if (t && t !== prev) {
+      allLines.push(t);
+      prev = t;
+    }
+  }
+
+  let re = null;
+  try { re = new RegExp(pattern, 'i'); } catch (_) { re = null; }
+  const needle = pattern.toLowerCase();
+
+  const matchIndices = [];
+  for (let i = 0; i < allLines.length; i++) {
+    const line = allLines[i];
+    const hit = re ? re.test(line) : line.toLowerCase().includes(needle);
+    if (hit) matchIndices.push(i);
+  }
+
+  const chosen = new Set();
+  let matchesShown = 0;
+  for (const idx of matchIndices) {
+    if (matchesShown >= maxMatches) break;
+    matchesShown += 1;
+    for (let j = Math.max(0, idx - context); j <= Math.min(allLines.length - 1, idx + context); j++) {
+      chosen.add(j);
+    }
+  }
+
+  const sorted = Array.from(chosen).sort((a, b) => a - b);
+  const lines = sorted.map(i => {
+    const s = allLines[i].length > 180 ? allLines[i].slice(0, 179) + '…' : allLines[i];
+    return `L${i + 1}: ${s}`;
+  });
+
+  return {
+    url: location.href,
+    title: (document.title || '').trim().slice(0, 80),
+    total_lines: allLines.length,
+    total_matches: matchIndices.length,
+    matches_shown: matchesShown,
+    lines,
+  };
+}
+"""
+
+FORMS_JS = r"""
+() => {
+  document.querySelectorAll('[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
+
+  const query = [
+    'input:not([type="hidden"])',
+    'textarea',
+    'select',
+    '[contenteditable="true"]',
+    '[role="textbox"]',
+    '[role="combobox"]',
+    '[role="checkbox"]',
+    '[role="switch"]'
+  ].join(',');
+
+  const clean = (s, maxLen = 60) => {
+    if (!s) return '';
+    const t = String(s).replace(/\s+/g, ' ').trim();
+    return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
+  };
+
+  const nodes = Array.from(document.querySelectorAll(query));
+  const fields = [];
+  let ref = 0;
+
+  for (const el of nodes) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    ref += 1;
+    el.setAttribute('data-st-ref', String(ref));
+
+    const tag = el.tagName.toLowerCase();
+    const type = el.getAttribute('type') || '';
+    const name = el.getAttribute('name') || el.getAttribute('id') || '';
+    const placeholder = el.getAttribute('placeholder') || '';
+    let label = el.getAttribute('aria-label') || el.getAttribute('title') || '';
+    if (!label && el.id) {
+      const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (lbl) label = lbl.innerText || lbl.textContent || '';
+    }
+    if (!label) {
+      const parentLbl = el.closest('label');
+      if (parentLbl) label = parentLbl.innerText || parentLbl.textContent || '';
+    }
+
+    const f = { ref, tag };
+    if (type) f.type = type;
+    if (name) f.name = clean(name, 40);
+    if (label) f.label = clean(label, 50);
+    if (placeholder) f.placeholder = clean(placeholder, 40);
+    if (el.required || el.getAttribute('aria-required') === 'true') f.required = true;
+    if (el.disabled) f.disabled = true;
+
+    if (type === 'checkbox' || type === 'radio' || el.getAttribute('role') === 'checkbox' || el.getAttribute('role') === 'switch') {
+      f.checked = !!(el.checked || el.getAttribute('aria-checked') === 'true');
+    } else if (type !== 'password') {
+      const val = el.isContentEditable ? (el.innerText || '') : (el.value || '');
+      if (val) f.value = clean(val, 50);
+    }
+
+    if (tag === 'select') {
+      f.options = Array.from(el.options).slice(0, 15).map(o => ({
+        value: clean(o.value, 30),
+        text: clean(o.text, 40),
+      }));
+    }
+
+    fields.push(f);
+  }
+
+  return {
+    url: location.href,
+    title: clean(document.title, 80),
+    shown: fields.length,
+    fields,
+  };
+}
+"""
+
+TABLES_JS = r"""
+(opts) => {
+  const maxTables = Math.max(1, Number((opts && opts.maxTables) || 5));
+  const maxRows = Math.max(1, Number((opts && opts.maxRows) || 30));
+
+  const clean = (s, maxLen = 60) => {
+    if (!s) return '';
+    const t = String(s).replace(/\s+/g, ' ').trim();
+    return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
+  };
+
+  const allTables = Array.from(document.querySelectorAll('table'));
+  const tables = [];
+
+  for (const tbl of allTables) {
+    if (tables.length >= maxTables) break;
+    const style = window.getComputedStyle(tbl);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const rect = tbl.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    const trs = Array.from(tbl.querySelectorAll('tr'));
+    const rows = [];
+    for (let i = 0; i < Math.min(trs.length, maxRows); i++) {
+      const cells = Array.from(trs[i].querySelectorAll('th, td')).map(c => clean(c.innerText || c.textContent || ''));
+      if (cells.some(Boolean)) rows.push(cells);
+    }
+    if (rows.length > 0) {
+      tables.push({
+        index: tables.length,
+        total_rows: trs.length,
+        rows,
+      });
+    }
+  }
+
+  return {
+    url: location.href,
+    title: clean(document.title, 80),
+    shown: tables.length,
+    tables,
+  };
+}
+"""
+
+
+def _item_sig(item: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        item.get("tag"),
+        item.get("type"),
+        item.get("role"),
+        item.get("label"),
+        item.get("placeholder"),
+        item.get("value"),
+        item.get("checked"),
+        item.get("disabled"),
+    )
+
+
+def compute_snap_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str, Any]:
+    """Return only added/changed items compared to the previous snap on the same URL."""
+    if not prev or prev.get("url") != curr.get("url"):
+        return {**curr, "diff": False}
+
+    prev_sigs = {_item_sig(it) for it in prev.get("items", [])}
+    changed = [it for it in curr.get("items", []) if _item_sig(it) not in prev_sigs]
+    unchanged = len(curr.get("items", [])) - len(changed)
+    return {
+        "ok": curr.get("ok", True),
+        "diff": True,
+        "url": curr.get("url", ""),
+        "title": curr.get("title", ""),
+        "total_found": curr.get("total_found", 0),
+        "shown": len(changed),
+        "unchanged": unchanged,
+        "items": changed,
+    }
