@@ -1,8 +1,8 @@
 <h1 align="center">⚡ SnapTab</h1>
 
 <p align="center">
-  <strong>Near-zero-token unified browser, web/platform, and Windows desktop control for AI agents.</strong><br/>
-  Control your open Chrome/Edge/Brave tabs, read & search sites without a browser, and operate installed Windows apps — zero screenshots, zero CDP prompts, zero automation banners.
+  <strong>Give any AI agent hands across your browser, the web, and Windows desktop — at ~98% fewer tokens.</strong><br/>
+  Control your open Chrome, Edge, or Brave tabs, read & search sites with zero browser RAM, and operate installed Windows apps — zero screenshots, zero CDP prompts, zero automation banners.
 </p>
 
 <p align="center">
@@ -12,8 +12,12 @@
 </p>
 
 <p align="center">
+  <sub>Works with <strong>Claude Code</strong> · <strong>Codex</strong> · <strong>Cursor</strong> · <strong>Antigravity</strong> · <strong>Gemini CLI</strong> · <strong>GitHub Copilot</strong></sub>
+</p>
+
+<p align="center">
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#how-to-activate-in-your-ai-agent">How to Activate in AI Agents</a> ·
+  <a href="#how-to-activate-in-your-ai-agent">How to Activate</a> ·
   <a href="docs/install.md">Install Guide</a> ·
   <a href="#commands">Commands</a> ·
   <a href="docs/troubleshooting.md">Troubleshooting</a>
@@ -23,21 +27,38 @@
 
 ## Why SnapTab?
 
-Most browser MCP servers and computer-use vision agents burn thousands of tokens on every step:
+Most browser MCP servers and computer-use vision agents burn through your context window taking screenshots on every click — and still force you into a fresh, logged-out browser.
 
 | Approach | Typical Cost (10-Step Task) | Live Logged-In Tabs | Native Desktop Apps | Prompts / Banners |
 |---|---|---|---|---|
 | Vision / Computer-Use Screenshot Loops | ~18,000–32,000 tokens | Rarely | Yes (fragile pixels) | Automation bar |
 | Raw HTML / MCP Server (35+ Tool Schemas) | ~5,000–12,000 tokens | Rarely | Separate MCP server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab v0.3** | **~120–450 tokens** *(~5–10 tokens via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
+| **SnapTab v0.3** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
 
-### 4-Tier Zero-Token Architecture
+### See the Difference (~35 tokens instead of a 2,000-token screenshot)
 
-1. **Built-In Zero-Browser Web & Platform Engine (`read` / `search`)**: Native stdlib readers & searchers for **GitHub**, **YouTube** (`--subtitles` transcript deduping), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web** (clean HTML extractor + Jina Reader + Exa free search + DuckDuckGo fallback), with `--grep` line filtering — zero browser RAM, no external `agent-reach` required.
-2. **Smart Tab-First Live Browser Bridge (`go`, `--attach`, `fetch`)**: Connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`) using native `chrome.tabs` + `chrome.scripting` (zero CDP prompts, zero automation banners). `snaptab go <url|keyword> --snap` reuses an already-open tab in-place or opens a new tab; `snaptab --attach fetch <path>` executes authenticated in-tab `fetch()` calls reusing your real session cookies.
-3. **Zero-Screenshot Windows Desktop & Installed App Control (`app`)**: Walks the **Windows UI Automation (UIA) Accessibility Tree** of any desktop window (File Explorer, Notepad, Office, VS Code, Slack, Spotify, native Save/Open dialogs) using the exact same `[ref]` + `--diff` format as browser `snap`, invokes controls directly via UIA `Invoke`/`Value`/`Toggle` patterns (no mouse needed), and discovers installed direct 0-token CLIs (`snaptab app installed`).
-4. **Unified Cross-App Batching & Zero-Token Macros (`run` / `macro`)**: Chain browser steps and `app.*` desktop steps in a single command, or save parameterized `{{var}}` workflows for ~0-token replay.
+```text
+$ snaptab go github --snap
+[reused]
+LinMhlaDoRh/snaptab | github.com/LinMhlaDoRh/snaptab | 4/92
+[1] in "Search or jump to…"
+[2] a "Issues"
+[3] a "Pull requests"
+[4] btn "Code"
+
+$ snaptab --attach click 4 --diff
+DIFF +2 (unchanged=4) | LinMhlaDoRh/snaptab | github.com/LinMhlaDoRh/snaptab
+[5] in val="https://github.com/LinMhlaDoRh/snaptab.git"
+[6] btn "Copy url to clipboard"
+```
+
+### 4-Tier Near-Zero-Token Architecture
+
+1. **Built-In Zero-Browser Web & Platform Engine (`read` / `search`)** — Native stdlib readers & searchers for **GitHub**, **YouTube** (`--subtitles` transcript deduping), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web** (clean HTML extractor + Jina Reader + Exa free search + DuckDuckGo fallback), with `--grep` line filtering and zero browser RAM.
+2. **Smart Tab-First Live Browser Bridge (`go`, `--attach`, `fetch`)** — Connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`) using native `chrome.tabs` + `chrome.scripting` (no CDP prompts, no automation banners). `snaptab go <url|keyword> --snap` reuses your already-open tab in-place or opens a new tab; `snaptab --attach fetch <path>` runs authenticated in-tab `fetch()` calls reusing your real cookies.
+3. **Zero-Screenshot Windows Desktop & Installed App Control (`app`)** — Walks the **Windows UI Automation (UIA) Accessibility Tree** of any desktop window (File Explorer, Notepad, Office, VS Code, Slack, Spotify, native Save/Open dialogs) using the exact same `[ref]` + `--diff` format, invokes controls directly via UIA `Invoke`/`Value`/`Toggle` patterns (no mouse movement needed), and discovers installed 0-token CLIs (`snaptab app installed`).
+4. **Unified Cross-App Batching & Zero-Token Macros (`run` / `macro`)** — Chain browser steps and `app.*` desktop steps in a single command, or save parameterized `{{var}}` workflows for ~0-token replay.
 
 ---
 
@@ -78,8 +99,8 @@ Then complete the **one-time 10-second extension step** in Chrome, Edge, or Brav
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 2. Turn ON **Developer mode** (top-right).
 3. Click **Load unpacked**, paste the **exact full path** printed by `snaptab setup` (e.g. `C:\Users\<you>\.snaptab\extension` on Windows or `/Users/<you>/.snaptab/extension` on macOS) directly into the **Folder** box, and click **Select Folder**.
-   - *(Tip: Select the `extension` subfolder containing `manifest.json`, not `.snaptab`. Or run `snaptab setup --open` to view it in Explorer/Finder.)*
-4. A green **`ON`** badge appears on **SnapTab Bridge** when connected.
+   - *(Tip: Select the `extension` subfolder containing `manifest.json`, not `.snaptab`. Or run `snaptab setup --open` to open it in Explorer/Finder.)*
+4. Confirm the green **`ON`** badge appears on **SnapTab Bridge**.
 
 *(Optional for Windows desktop control from sandboxed AI agents)*: Run `snaptab app daemon` once in your Windows terminal so sandboxed agents can reach your authorized desktop windows over `127.0.0.1:19227`.
 
@@ -100,7 +121,7 @@ To activate SnapTab in **any chat**, simply include the **`snaptab`** keyword in
 | **Control an installed Windows app** | `"Using snaptab, inspect my open Notepad window, add the summary, and press Ctrl+S."` |
 | **Replay a saved 0-token workflow** | `"Using snaptab, run my site-search macro for 'playwright'."` |
 
-> **Why mention `snaptab`?** Most AI agents have their own built-in vision/screenshot browser tool that burns 1,500–3,000+ tokens per step. Saying **"using snaptab"** tells your agent to use the `snaptab` skill & CLI instead — keeping your token usage near zero.
+> **Why mention `snaptab`?** Most AI agents default to built-in vision/screenshot browsers that burn 1,500–3,000+ tokens per step. Saying **"using snaptab"** tells your agent to use the `snaptab` skill & CLI instead — keeping your token usage near zero.
 
 ---
 
@@ -167,10 +188,10 @@ snaptab doctor
 
 ## Security & Privacy
 
-- All local daemons bind strictly to `127.0.0.1` — never exposed to your LAN or internet.
+- All local daemons (`19223`, `19225`, `19226`, `19227`) bind strictly to `127.0.0.1` — never exposed to your LAN or internet.
 - Password inputs (`type="password"`) are never read or printed by `snap` or `forms`.
 - Anti-bot / human-verification gates (CAPTCHAs, Cloudflare Turnstile) are detected and halted cleanly — never bypassed.
-- See [SECURITY.md](SECURITY.md) for details.
+- See [SECURITY.md](SECURITY.md) for full details.
 
 ## License
 

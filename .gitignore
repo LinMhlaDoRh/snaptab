@@ -6,6 +6,7 @@ __pycache__/
 dist/
 build/
 .venv/
+uv.lock
 venv/
 .pytest_cache/
 .ruff_cache/

@@ -12,7 +12,7 @@ You selected the parent `.snaptab` folder instead of the `extension` subfolder.
 
 Only one extension should connect to `ws://127.0.0.1:19226` per browser.
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
-2. **Remove** any older bridge extension (for example, an older `Lean Browser Bridge` extension) before loading **SnapTab Bridge**.
+2. **Remove** any older or conflicting bridge extension using port `19226` before loading **SnapTab Bridge**.
 3. Click the **reload (↻)** icon on **SnapTab Bridge** and verify the green **`ON`** badge appears.
 
 ## Extension Bridge says "not connected yet"
