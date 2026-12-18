@@ -26,6 +26,7 @@ description: >-
 | Authenticated in-tab API call (reuses cookies) | `snaptab --attach fetch <url-or-path> [--method POST --body '...']` |
 | Search page text or extract forms/tables | `snaptab --attach grep "<pat>"` / `forms` / `tables` |
 | Interact & return ONLY changed elements | `snaptab --attach click <ref> --diff` / `fill <ref> "<text>" --diff` |
+| Upload a local file to any web page (CSP-safe, no OS file picker) | `snaptab --attach upload <local-file-path> [--target <ref\|selector>]` |
 | List open Windows apps / installed apps & CLIs | `snaptab app windows` / `snaptab app installed [--match <kw>]` |
 | Inspect & control any desktop app (no screenshots) | `snaptab app snap [win]` → `app click <ref> --diff` / `app fill <ref> "x"` / `app keys "Ctrl+S"` |
 | Run mixed browser + desktop batch or macro | `snaptab --attach run --file steps.json` / `snaptab --attach macro run <name> --var k=v` |
@@ -34,5 +35,6 @@ description: >-
 ## Setup Notes
 
 - Run `snaptab setup` once to unpack `~/.snaptab/extension` and install global skills, then load unpacked in `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
-- For desktop app control from sandboxed AI agents, run `snaptab app daemon` once in your Windows terminal (`127.0.0.1:19227`).
+- For web file uploads in Chrome/Edge/Brave, use `snaptab --attach upload <file-path>` instead of opening the OS file picker — it runs in the extension's `ISOLATED` world (CSP-safe even on LinkedIn/GitHub) and works inside sandboxed agents with zero desktop daemon needed.
+- For native Windows desktop app control from sandboxed AI agents, ask the user to run `snaptab app autostart` (or `snaptab app daemon`) once in a normal Windows PowerShell window (`127.0.0.1:19227`).
 - Never take screenshots unless explicitly requested; never bypass CAPTCHAs, human-verification gates, or login walls.

@@ -376,6 +376,13 @@ class BrowserController:
             res = self.page.evaluate(expr)
             return {"ok": True, "result": res}
 
+        if op == "upload":
+            file_path = str(Path(params["path"]).expanduser().resolve())
+            target = str(params.get("target") or "").strip()
+            loc = self._resolve_target(target) if target else self.page.locator('input[type="file"]').first
+            loc.set_input_files(file_path, timeout=15000)
+            return {"ok": True, "filename": Path(file_path).name, "path": file_path}
+
         if op == "fetch":
             fetch_js = """async (opts) => {
               try {

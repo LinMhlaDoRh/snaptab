@@ -151,6 +151,37 @@ def discover_installed_apps(match: str | None = None, limit: int = 40) -> dict[s
     }
 
 
+def configure_autostart(remove: bool = False) -> dict[str, Any]:
+    """Create or remove a Windows Startup shortcut for `snaptab app daemon`."""
+    if os.name != "nt":
+        return {"ok": False, "error": "Startup autostart is supported on Windows only."}
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return {"ok": False, "error": "APPDATA environment variable is not set."}
+    startup_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    shortcut_path = startup_dir / "SnapTabDesktop.lnk"
+    if remove:
+        if shortcut_path.is_file():
+            shortcut_path.unlink()
+            return {"ok": True, "removed": True, "path": str(shortcut_path)}
+        return {"ok": True, "removed": False, "message": "Autostart shortcut was not installed."}
+
+    snaptab_exe = shutil.which("snaptab") or sys.executable
+    args = "app daemon" if Path(snaptab_exe).stem.lower() == "snaptab" else "-m snaptab.desktop"
+    startup_dir.mkdir(parents=True, exist_ok=True)
+    ps_script = (
+        f"$ws = New-Object -ComObject WScript.Shell; "
+        f"$sc = $ws.CreateShortcut({json.dumps(str(shortcut_path))}); "
+        f"$sc.TargetPath = {json.dumps(str(snaptab_exe))}; "
+        f"$sc.Arguments = {json.dumps(args)}; "
+        f"$sc.WindowStyle = 7; "
+        f"$sc.Description = 'SnapTab local Windows UIA desktop daemon (127.0.0.1:19227)'; "
+        f"$sc.Save(); "
+        f"[ordered]@{{ ok = $true; path = {json.dumps(str(shortcut_path))}; target = {json.dumps(str(snaptab_exe))} }} | ConvertTo-Json -Compress"
+    )
+    return _run_ps_json(ps_script, timeout=15.0)
+
+
 def _save_refs(state: dict[str, Any]) -> None:
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)

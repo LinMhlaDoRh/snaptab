@@ -27,8 +27,8 @@ Only one extension should connect to `ws://127.0.0.1:19226` per browser.
 ## `snaptab app windows` shows 0 windows inside an AI agent
 
 Some AI coding agents run terminal commands inside an isolated Windows desktop/sandbox where `EnumWindows` cannot see your interactive desktop windows.
-- Start `snaptab app daemon` once in your normal Windows terminal (`127.0.0.1:19227`).
-- `snaptab app ...` commands from any agent will automatically connect to your local daemon.
+- **For web file uploads**: Use `snaptab --attach upload ./file.png` instead of opening the Windows file picker — it runs inside the extension's `ISOLATED` world (CSP-safe, works inside sandboxed agents with no desktop daemon needed).
+- **For native Windows desktop apps**: Run `snaptab app autostart` (or `snaptab app daemon`) once in your normal Windows PowerShell window (`127.0.0.1:19227`). Every sandboxed AI chat will then connect automatically.
 
 ## Active tab is `chrome://...` or `edge://...`
 

@@ -105,3 +105,6 @@ def test_v03_cli_parser_commands() -> None:
     assert p.parse_args(["app", "click", "3", "--window", "Notepad"]).app_cmd == "click"
     assert p.parse_args(["app", "fill", "2", "hello", "--submit"]).submit is True
     assert p.parse_args(["app", "keys", "Ctrl+S"]).keys == "Ctrl+S"
+    assert p.parse_args(["app", "autostart", "--remove"]).remove is True
+    u_args = p.parse_args(["upload", "demo.png", "--target", "#file-input"])
+    assert u_args.cmd == "upload" and u_args.path == "demo.png" and u_args.target == "#file-input"

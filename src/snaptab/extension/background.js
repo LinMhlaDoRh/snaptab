@@ -601,6 +601,54 @@ function pageEval(expr) {
   }
 }
 
+function pageUpload(opts) {
+  try {
+    const target = opts.target != null ? String(opts.target).trim() : "";
+    let input = null;
+    if (target) {
+      let s = target.startsWith("@") ? target.slice(1) : target;
+      if (/^\d+$/.test(s)) input = document.querySelector(`[data-st-ref="${s}"]`);
+      if (!input) input = document.querySelector(target);
+    }
+    if (!input || input.tagName !== "INPUT" || input.type !== "file") {
+      const allFileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+      if (!allFileInputs.length) {
+        return { ok: false, error: "No <input type=\"file\"> found on page. Click the upload/media trigger first if it renders lazily." };
+      }
+      const mime = String(opts.mime || "");
+      const ext = String(opts.filename || "").split(".").pop().toLowerCase();
+      input =
+        allFileInputs.find((el) => {
+          const acc = (el.accept || "").toLowerCase();
+          if (!acc) return true;
+          if (mime && acc.includes(mime.split("/")[0] + "/")) return true;
+          if (ext && acc.includes("." + ext)) return true;
+          return false;
+        }) || allFileInputs[0];
+    }
+    const bin = atob(String(opts.base64 || ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const file = new File([bytes], String(opts.filename || "upload.bin"), {
+      type: String(opts.mime || "application/octet-stream"),
+    });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return {
+      ok: true,
+      filename: file.name,
+      size: file.size,
+      mime: file.type,
+      accept: input.accept || "",
+    };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
 async function pageFetch(opts) {
   try {
     const url = String(opts.url || "");
@@ -853,6 +901,23 @@ async function handleCommand(op, params) {
   if (op === "eval") {
     const tab = await resolveTab(null, true);
     return await execInTab(tab.id, pageEval, [params.js], "MAIN");
+  }
+
+  if (op === "upload") {
+    const tab = await resolveTab(null, true);
+    return await execInTab(
+      tab.id,
+      pageUpload,
+      [
+        {
+          target: params.target || "",
+          filename: params.filename || "upload.bin",
+          mime: params.mime || "application/octet-stream",
+          base64: params.base64 || "",
+        },
+      ],
+      "ISOLATED"
+    );
   }
 
   if (op === "fetch") {

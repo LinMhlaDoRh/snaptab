@@ -147,6 +147,8 @@ def _print_desktop_result(op: str, res: dict[str, Any], as_json: bool) -> int:
         print(f"WINDOWS {len(wins)}")
         for w in wins:
             print(f"[{w['index']}] {_short_text(w.get('title', ''), 60)} | proc={w.get('proc')} pid={w.get('pid')}")
+        if not wins and os.name == "nt" and not _desktop_status():
+            print("Hint: If running inside a sandboxed agent, run `snaptab app autostart` (or `snaptab app daemon`) once in a normal Windows PowerShell window.")
     elif op == "installed":
         clis = res.get("clis") or []
         apps = res.get("apps") or []
@@ -521,6 +523,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("eval", help="Evaluate JavaScript expression on page")
     sp.add_argument("js")
 
+    sp = sub.add_parser("upload", help="Upload a local file to a web <input type=file> (CSP-safe, no Windows file picker needed)")
+    sp.add_argument("path", help="Local file path to upload")
+    sp.add_argument("--target", default=None, help="Optional @ref or CSS selector for a specific <input type=file>")
+
     sp = sub.add_parser("run", help="Run multiple steps in a single command (JSON array)")
     sp.add_argument("--steps", default=None, help="JSON list of step objects (or read from stdin if omitted)")
     sp.add_argument("--file", default=None, help="Path to JSON file containing steps")
@@ -618,6 +624,8 @@ def build_parser() -> argparse.ArgumentParser:
     asp = app_sub.add_parser("close", help="Gracefully close a desktop window")
     asp.add_argument("window")
     app_sub.add_parser("daemon", help="Run user-session Windows UIA desktop daemon on 127.0.0.1:19227")
+    asp = app_sub.add_parser("autostart", help="Install or remove Windows Startup shortcut for `snaptab app daemon`")
+    asp.add_argument("--remove", action="store_true", help="Remove the Startup shortcut")
     app_sub.add_parser("status", help="Check Windows UIA desktop daemon status")
     app_sub.add_parser("stop", help="Stop Windows UIA desktop daemon")
 
@@ -791,6 +799,11 @@ def main() -> None:
 
             run_desktop_daemon(port=DEFAULT_DESKTOP_PORT)
             sys.exit(0)
+        if acmd == "autostart":
+            from snaptab.desktop import configure_autostart
+
+            res = configure_autostart(remove=bool(args.remove))
+            sys.exit(_print_desktop_result("autostart", res, args.as_json))
         if acmd == "status":
             dst = _desktop_status()
             if args.as_json:
@@ -1124,6 +1137,28 @@ def main() -> None:
         params = {"ms": args.ms, "selector": args.selector}
     elif args.cmd == "eval":
         params = {"js": args.js}
+    elif args.cmd == "upload":
+        import base64
+        import mimetypes
+
+        fpath = Path(args.path).expanduser().resolve()
+        if not fpath.is_file():
+            print(f"ERROR: File not found: {fpath}", file=sys.stderr)
+            sys.exit(1)
+        if use_extension_bridge:
+            raw_bytes = fpath.read_bytes()
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                print("ERROR: File exceeds 25 MB extension bridge upload limit.", file=sys.stderr)
+                sys.exit(1)
+            mime, _ = mimetypes.guess_type(fpath.name)
+            params = {
+                "target": args.target or "",
+                "filename": fpath.name,
+                "mime": mime or "application/octet-stream",
+                "base64": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+        else:
+            params = {"target": args.target or "", "path": str(fpath)}
     elif args.cmd in ("run", "macro"):
         params = {"steps": mixed_steps or []}
     elif args.cmd == "tab":

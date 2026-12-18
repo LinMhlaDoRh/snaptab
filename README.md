@@ -152,6 +152,7 @@ snaptab --attach forms                             # Structured form fields + se
 snaptab --attach tables --max-rows 20              # Compact pipe-delimited tables
 snaptab --attach fill 1 "Deploy v2" --diff         # Fill + return only DOM diff
 snaptab --attach click 4 --diff                    # Click + return only DOM diff
+snaptab --attach upload ./chart.png                # CSP-safe file upload (no OS file picker needed)
 ```
 
 ### Zero-Screenshot Windows Desktop & Installed Apps (`app`)
@@ -164,6 +165,7 @@ snaptab app fill 3 "Draft notes" --window Notepad  # Set text directly via UIA V
 snaptab app keys "Ctrl+S" --window Notepad         # Send keyboard shortcut
 snaptab app click 4 --window Notepad --diff        # Invoke button via UIA InvokePattern + diff
 snaptab app launch calc                            # Launch an installed app
+snaptab app autostart                              # Auto-start desktop UIA daemon silently on Windows login
 ```
 
 ### Mixed Browser + Desktop Batching (`run`) & Zero-Token Macros (`macro`)
