@@ -17,7 +17,7 @@ from typing import Any
 from websockets.asyncio.server import ServerConnection, serve
 
 from snaptab.config import DEFAULT_BRIDGE_HTTP_PORT, DEFAULT_BRIDGE_WS_PORT
-from snaptab.dom import compute_snap_diff
+from snaptab.dom import collapse_repeated_items, compute_snap_diff
 
 
 class ExtensionBridge:
@@ -110,12 +110,18 @@ class ExtensionBridge:
                 out_path.write_bytes(base64.b64decode(b64))
                 res["path"] = str(out_path)
             elif op == "snap" and res.get("ok"):
+                if not params.get("all") and isinstance(res.get("items"), list):
+                    res["items"] = collapse_repeated_items(res["items"])
+                    res["shown"] = len(res["items"])
                 tab_key = f"{name}:{res.get('tab_id', 'default')}"
                 prev = self.last_snaps.get(tab_key)
                 self.last_snaps[tab_key] = res
                 if want_diff:
                     res = compute_snap_diff(prev, res)
             elif op in ("open", "go") and params.get("snap") and isinstance(res.get("snap"), dict) and res["snap"].get("ok"):
+                if not params.get("all") and isinstance(res["snap"].get("items"), list):
+                    res["snap"]["items"] = collapse_repeated_items(res["snap"]["items"])
+                    res["snap"]["shown"] = len(res["snap"]["items"])
                 tab_key = f"{name}:{res['snap'].get('tab_id', 'default')}"
                 self.last_snaps[tab_key] = res["snap"]
             elif (want_diff or want_snap) and res.get("ok"):

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SnapTab Bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-prompt bridge letting SnapTab control your open tabs with minimal token usage (no CDP prompt, no automation banner).",
   "permissions": [
     "tabs",

@@ -269,15 +269,17 @@ def _short_text(s: str, max_len: int = 55) -> str:
 
 
 def _format_snap(data: dict[str, Any]) -> str:
+    modal_tag = "[modal] " if data.get("modal") else ""
     if data.get("diff"):
-        hdr = f"DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}) | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
+        hdr = f"{modal_tag}DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}) | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
     else:
-        hdr = f"{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}"
+        hdr = f"{modal_tag}{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}"
     lines = [hdr]
     for item in data.get("items", []):
         ref = item["ref"]
         tag = TAG_SHORT.get(item["tag"], item["tag"])
-        kind = f"{tag}[{item['type']}]" if item.get("type") else tag
+        itype = item.get("type")
+        kind = f"{tag}[{itype}]" if itype and not (tag == "btn" and itype == "button") else tag
         if item.get("role"):
             kind += f"({item['role']})"
         parts = [f"[{ref}]", kind]
@@ -293,6 +295,10 @@ def _format_snap(data: dict[str, Any]) -> str:
             parts.append("dis")
         if item.get("href"):
             parts.append(f"->{item['href']}")
+        if item.get("repeat_count", 0) > 1:
+            extra = item["repeat_count"] - 1
+            rrefs = ",".join(str(r) for r in (item.get("repeat_refs") or []))
+            parts.append(f"(+{extra} more: {rrefs})" if rrefs else f"(+{extra} more)")
         lines.append(" ".join(parts))
     return "\n".join(lines)
 
@@ -321,9 +327,18 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         print("---")
         print(res.get("body", ""))
     elif op == "text":
+        from snaptab.cache import check_or_store
+
+        raw_txt = str(res.get("text") or "")
+        cached = check_or_store(
+            f"text:{res.get('url', '')}",
+            raw_txt,
+            max_chars=max(len(raw_txt), 3500),
+            allow_dedup=not full_urls,
+        )
         print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
         print("---")
-        print(res.get("text", ""))
+        print(cached["text"])
     elif op == "grep":
         print(
             f"GREP {res.get('matches_shown', 0)}/{res.get('total_matches', 0)} "
@@ -450,14 +465,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=50)
     sp.add_argument("--selector", default=None)
     sp.add_argument("--viewport-only", action="store_true")
+    sp.add_argument("--all", action="store_true", help="Disable modal auto-scoping and repeated-item collapsing")
     sp.add_argument("--diff", action="store_true", help="Return only added/changed elements since last snap")
     sp.add_argument("--hrefs", action="store_true", help="Include link href URLs (omitted by default to save tokens)")
     sp.add_argument("--match", default=None, help="Filter elements by case-insensitive substring or regex")
     sp.add_argument("--only", default=None, choices=["inputs", "buttons", "links"], help="Filter element category")
 
-    sp = sub.add_parser("text", help="Extract clean readable page text")
+    sp = sub.add_parser("text", help="Extract clean readable page text (auto-dedups unchanged reads)")
     sp.add_argument("--max-chars", type=int, default=3500)
     sp.add_argument("--selector", default=None)
+    sp.add_argument("--full", action="store_true", help="Bypass cross-call UNCHANGED dedup cache")
 
     sp = sub.add_parser("grep", help="Search page text in-browser and return only matching lines")
     sp.add_argument("pattern", help="Substring or regex pattern")
@@ -465,7 +482,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-matches", type=int, default=20)
     sp.add_argument("--selector", default=None)
 
-    sub.add_parser("forms", help="Extract visible form fields with @ref IDs and options")
+    sp = sub.add_parser("forms", help="Extract visible form fields with @ref IDs and options")
+    sp.add_argument("--all", action="store_true", help="Disable modal auto-scoping")
 
     sp = sub.add_parser("tables", help="Extract visible HTML tables in compact rows")
     sp.add_argument("--max-tables", type=int, default=5)
@@ -474,6 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("click", help="Click element by @ref number or CSS/text= selector")
     sp.add_argument("target")
     sp.add_argument("--wait-ms", type=int, default=0)
+    sp.add_argument("--settle", action="store_true", help="Wait for DOM mutations to settle (150ms idle) instead of fixed sleep")
     sp.add_argument("--diff", action="store_true", help="Return only changed elements after clicking")
     sp.add_argument("--snap", action="store_true", help="Return full compact snap after clicking")
 
@@ -484,6 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("target")
     sp.add_argument("text")
     sp.add_argument("--submit", action="store_true", help="Press Enter after filling")
+    sp.add_argument("--settle", action="store_true", help="Wait for DOM mutations to settle after filling")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
 
@@ -493,6 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--delay-ms", type=int, default=20)
     sp.add_argument("--clear", action="store_true", help="Select-all and clear before typing")
     sp.add_argument("--submit", action="store_true", help="Press Enter after typing")
+    sp.add_argument("--settle", action="store_true")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
 
@@ -503,12 +524,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("press", help="Press a keyboard key (e.g. Enter, Escape, Tab)")
     sp.add_argument("key")
     sp.add_argument("--target", default=None)
+    sp.add_argument("--settle", action="store_true")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
 
     sp = sub.add_parser("select", help="Select dropdown option by value")
     sp.add_argument("target")
     sp.add_argument("value")
+    sp.add_argument("--settle", action="store_true")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
 
@@ -578,6 +601,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--grep", default=None, help="Filter output to matching lines only")
     sp.add_argument("--context", type=int, default=0, help="Lines of context around --grep matches")
     sp.add_argument("--subtitles", action="store_true", help="Include deduplicated YouTube transcript/captions")
+    sp.add_argument("--full", action="store_true", help="Bypass cross-call UNCHANGED dedup cache")
     sp.add_argument("--browser", action="store_true", help="Force live browser rendering instead of zero-browser reader")
 
     sp = sub.add_parser("search", help="Zero-key web or platform search (github, youtube, hn, wiki, arxiv, so, reddit, or web)")
@@ -667,7 +691,15 @@ def main() -> None:
 
     is_attach = bool(args.attach or args.cdp or args.attach_browser)
     port = args.port if args.port is not None else (DEFAULT_ATTACH_PORT if is_attach else DEFAULT_PORT)
-    cdp_url = discover_cdp_url(args.cdp, browser=args.attach_browser) if is_attach else None
+    cdp_url: str | None = None
+
+    def _resolve_cdp() -> str | None:
+        nonlocal cdp_url
+        if not is_attach:
+            return None
+        if cdp_url is None:
+            cdp_url = discover_cdp_url(args.cdp, browser=args.attach_browser)
+        return cdp_url
 
     if args.cmd == "status":
         if is_attach and not args.cdp:
@@ -966,7 +998,19 @@ def main() -> None:
                 if args.as_json:
                     print(json.dumps(native_res, ensure_ascii=False))
                 else:
-                    print(format_native_read(native_res, max_chars=args.max_chars, grep=args.grep, context=args.context))
+                    if args.grep:
+                        print(format_native_read(native_res, max_chars=args.max_chars, grep=args.grep, context=args.context))
+                    else:
+                        from snaptab.cache import check_or_store
+
+                        hdr = f"[{native_res.get('source', 'web')}] {native_res.get('title', '')} | {native_res.get('url', '')}"
+                        cached = check_or_store(
+                            f"read:{native_res.get('url', args.url)}",
+                            str(native_res.get("text") or "").strip(),
+                            max_chars=args.max_chars,
+                            allow_dedup=not bool(args.full),
+                        )
+                        print(f"{hdr}\n---\n{cached['text']}")
                 sys.exit(0)
             if native_res.get("blocked"):
                 # Respect anti-bot / human-verification gates: stop cleanly, never bypass.
@@ -1001,7 +1045,7 @@ def main() -> None:
             text_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "text", {"max_chars": args.max_chars}, browser=args.attach_browser)
             sys.exit(_print_result("text", text_res, args.as_json))
 
-        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
+        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=_resolve_cdp())
         open_res = _post(port, "open", {"url": args.url, "wait_until": "domcontentloaded"})
         if not open_res.get("ok"):
             sys.exit(_print_result("open", open_res, args.as_json))
@@ -1042,7 +1086,7 @@ def main() -> None:
             if is_attach and not args.cdp:
                 print("ERROR: SnapTab Bridge extension is not connected.", file=sys.stderr)
                 sys.exit(1)
-            _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
+            _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=_resolve_cdp())
         last_res: dict[str, Any] = {"ok": True}
         completed = 0
         for idx, step in enumerate(mixed_steps):
@@ -1072,7 +1116,7 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=cdp_url)
+        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=_resolve_cdp())
 
     params: dict[str, Any] = {}
     if args.cmd == "open":
@@ -1091,6 +1135,7 @@ def main() -> None:
             "limit": args.limit,
             "selector": args.selector,
             "viewport_only": args.viewport_only,
+            "all": args.all,
             "diff": args.diff,
             "hrefs": args.hrefs,
             "match": args.match,
@@ -1106,15 +1151,15 @@ def main() -> None:
             "selector": args.selector,
         }
     elif args.cmd == "forms":
-        params = {}
+        params = {"all": args.all}
     elif args.cmd == "tables":
         params = {"max_tables": args.max_tables, "max_rows": args.max_rows}
     elif args.cmd == "click":
-        params = {"target": args.target, "wait_ms": args.wait_ms, "diff": args.diff, "snap": args.snap}
+        params = {"target": args.target, "wait_ms": args.wait_ms, "settle": args.settle, "diff": args.diff, "snap": args.snap}
     elif args.cmd == "hover":
         params = {"target": args.target}
     elif args.cmd == "fill":
-        params = {"target": args.target, "text": args.text, "submit": args.submit, "diff": args.diff, "snap": args.snap}
+        params = {"target": args.target, "text": args.text, "submit": args.submit, "settle": args.settle, "diff": args.diff, "snap": args.snap}
     elif args.cmd == "type":
         params = {
             "target": args.target,
@@ -1122,15 +1167,16 @@ def main() -> None:
             "delay_ms": args.delay_ms,
             "clear": args.clear,
             "submit": args.submit,
+            "settle": args.settle,
             "diff": args.diff,
             "snap": args.snap,
         }
     elif args.cmd in ("back", "forward", "reload"):
         params = {}
     elif args.cmd == "press":
-        params = {"key": args.key, "target": args.target, "diff": args.diff, "snap": args.snap}
+        params = {"key": args.key, "target": args.target, "settle": args.settle, "diff": args.diff, "snap": args.snap}
     elif args.cmd == "select":
-        params = {"target": args.target, "value": args.value, "diff": args.diff, "snap": args.snap}
+        params = {"target": args.target, "value": args.value, "settle": args.settle, "diff": args.diff, "snap": args.snap}
     elif args.cmd == "scroll":
         params = {"direction": args.direction, "px": args.px}
     elif args.cmd == "wait":

@@ -8,6 +8,7 @@ SNAP_JS = r"""
 (opts) => {
   const limit = (opts && opts.limit) || 50;
   const selector = (opts && opts.selector) || null;
+  const includeAll = !!(opts && opts.all);
   const includeHrefs = !!(opts && opts.hrefs);
   const only = (opts && opts.only) ? String(opts.only).toLowerCase() : null;
   const matchRaw = (opts && opts.match) ? String(opts.match) : null;
@@ -15,11 +16,6 @@ SNAP_JS = r"""
   if (matchRaw) {
     try { matchRe = new RegExp(matchRaw, 'i'); } catch (_) { matchRe = null; }
   }
-  const root = selector ? document.querySelector(selector) : document;
-  if (!root) return { error: `Selector not found: ${selector}`, items: [] };
-
-  document.querySelectorAll('[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
-
   const query = [
     'a[href]',
     'button',
@@ -37,6 +33,26 @@ SNAP_JS = r"""
     '[role="switch"]',
     '[contenteditable="true"]'
   ].join(',');
+
+  let root = selector ? document.querySelector(selector) : null;
+  let scopedModal = false;
+  if (!root && !selector && !includeAll) {
+    const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const st = window.getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      if (st.display !== 'none' && st.visibility !== 'hidden' && r.width >= 100 && r.height >= 60 && m.querySelector(query)) {
+        root = m;
+        scopedModal = true;
+        break;
+      }
+    }
+  }
+  if (!root) root = selector ? null : document;
+  if (!root) return { error: `Selector not found: ${selector}`, items: [] };
+
+  document.querySelectorAll('[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
 
   const nodes = Array.from(root.querySelectorAll(query));
   const items = [];
@@ -98,8 +114,8 @@ SNAP_JS = r"""
     el.setAttribute('data-st-ref', String(ref));
 
     const item = { ref, tag };
-    if (type && type !== 'text') item.type = type;
-    if (role && role !== tag && role !== 'button' && role !== 'link') item.role = role;
+    if (type && type !== 'text' && !(tag === 'button' && type === 'button')) item.type = type;
+    if (role && role !== tag && !['button', 'link', 'listitem', 'generic', 'presentation', 'none'].includes(role)) item.role = role;
     if (label) item.label = label;
     if (placeholder && placeholder !== label) item.placeholder = clean(placeholder, 40);
     if (includeHrefs && tag === 'a') {
@@ -121,6 +137,7 @@ SNAP_JS = r"""
   return {
     url: location.href,
     title: clean(document.title, 80),
+    modal: scopedModal,
     total_found: nodes.length,
     shown: items.length,
     items,
@@ -367,6 +384,80 @@ TABLES_JS = r"""
   };
 }
 """
+
+
+SETTLE_JS = r"""
+(opts) => new Promise((resolve) => {
+  const idleMs = Math.max(50, Number((opts && opts.idleMs) || 150));
+  const maxMs = Math.max(idleMs, Number((opts && opts.maxMs) || 3000));
+  let done = false;
+  let idleTimer = null;
+  let maxTimer = null;
+  const observer = new MutationObserver(() => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(finish, idleMs);
+  });
+  function finish() {
+    if (done) return;
+    done = true;
+    observer.disconnect();
+    clearTimeout(idleTimer);
+    clearTimeout(maxTimer);
+    resolve({ ok: true, settled: true });
+  }
+  const target = document.body || document.documentElement;
+  if (target) {
+    observer.observe(target, { childList: true, subtree: true, attributes: true });
+  }
+  idleTimer = setTimeout(finish, idleMs);
+  maxTimer = setTimeout(finish, maxMs);
+})
+"""
+
+
+def _collapse_key(item: dict[str, Any]) -> str | None:
+    tag = str(item.get("tag") or "")
+    if tag in ("input", "textarea", "select"):
+        return None
+    label = str(item.get("label") or "").strip().lower()
+    if not label:
+        return None
+    words = label.split()
+    if len(words) >= 3:
+        prefix = " ".join(words[:3])
+    else:
+        prefix = label
+    return f"{tag}|{prefix}"
+
+
+def collapse_repeated_items(items: list[dict[str, Any]], threshold: int = 3) -> list[dict[str, Any]]:
+    """Collapse repeated sibling action patterns (e.g., feed/grid buttons) into 1 compact line."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        key = _collapse_key(it)
+        if key:
+            groups.setdefault(key, []).append(it)
+
+    collapsed_keys = {k for k, v in groups.items() if len(v) >= threshold}
+    if not collapsed_keys:
+        return items
+
+    emitted: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for it in items:
+        key = _collapse_key(it)
+        if key and key in collapsed_keys:
+            if key in emitted:
+                continue
+            emitted.add(key)
+            grp = groups[key]
+            rep = dict(grp[0])
+            rep["repeat_count"] = len(grp)
+            rep["repeat_refs"] = [g["ref"] for g in grp[1:8]]
+            out.append(rep)
+        else:
+            out.append(it)
+    return out
 
 
 def _item_sig(item: dict[str, Any]) -> tuple[Any, ...]:

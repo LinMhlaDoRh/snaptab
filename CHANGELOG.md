@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 — 2026-12-19
+
+- **~3× faster `--attach` commands**: Removed the unconditional `discover_cdp_url()` probe (`127.0.0.1:9333`) from the Extension Bridge hot path, cutting ~1,000 ms of Windows loopback stall from every `--attach` call.
+- **Auto-modal scoping & repeated-item collapsing (`snap` / `forms`)**: Automatically scopes `snap` and `forms` to the active visible dialog/modal (`[modal]`, override with `--all`) and collapses repeated sibling feed/grid buttons (`(+N more: ...)`) for 40–80% fewer tokens.
+- **BPE-optimal tags**: Dropped redundant `btn[button]` and `(listitem)`/`(generic)` noise in `snap` output (~20–30% fewer BPE tokens per line).
+- **Smart DOM-settle (`--settle`)**: Uses a `MutationObserver` (150 ms idle, 3 s cap) on `click`, `fill`, `type`, `press`, and `select` instead of blind `--wait-ms` sleeps.
+- **Cross-call deduplication & disk-spill cache (`src/snaptab/cache.py`)**: Repeat `read`/`text` calls on unchanged content return a ~13-token `UNCHANGED #<hash>` reference (override with `--full`), and large outputs spill cleanly to `~/.snaptab/cache/<hash>.txt`.
+- **CSP-safe web file upload (`snaptab --attach upload <file>`) & Windows `snaptab app autostart`**: Upload files directly in the extension's `ISOLATED` world with no Windows file picker needed, and optionally auto-start the desktop UIA daemon on login.
+- **Ultra-compact `SKILL.md` (~200 tokens)**: Cuts idle per-turn agent context overhead.
+
 ## 0.3.0 — 2026-12-18
 
 - **Built-in Zero-Browser Web & Platform Engine (`src/snaptab/web.py`)**: Native compact `read` and `search` across GitHub (`gh`/REST), YouTube (`yt-dlp` metadata + deduplicated `--subtitles` + oEmbed fallback), Hacker News, Wikipedia, ArXiv, StackOverflow, V2EX, Reddit, and the general web (direct clean HTML extractor + Jina Reader + Exa free search + DuckDuckGo fallback), with `--grep` line filtering and strict anti-bot/CAPTCHA halt detection. No external `agent-reach` install required.

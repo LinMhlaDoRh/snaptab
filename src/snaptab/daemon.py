@@ -18,9 +18,11 @@ from snaptab.config import STATE_DIR
 from snaptab.dom import (
     FORMS_JS,
     GREP_JS,
+    SETTLE_JS,
     SNAP_JS,
     TABLES_JS,
     TEXT_JS,
+    collapse_repeated_items,
     compute_snap_diff,
 )
 
@@ -224,6 +226,9 @@ class BrowserController:
             res = {"ok": "error" not in data, **data}
             prev = self._last_snaps.get(self._active_index)
             if res.get("ok"):
+                if not params.get("all") and isinstance(res.get("items"), list):
+                    res["items"] = collapse_repeated_items(res["items"])
+                    res["shown"] = len(res["items"])
                 self._last_snaps[self._active_index] = res
             if params.get("diff") and res.get("ok"):
                 return compute_snap_diff(prev, res)
@@ -271,7 +276,12 @@ class BrowserController:
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
             loc.click(timeout=timeout)
-            if params.get("wait_ms"):
+            if params.get("settle"):
+                try:
+                    self.page.evaluate(SETTLE_JS, {"idleMs": int(params.get("idle_ms", 150)), "maxMs": int(params.get("max_ms", 3000))})
+                except Exception:
+                    pass
+            elif params.get("wait_ms"):
                 self.page.wait_for_timeout(int(params["wait_ms"]))
             return self._attach_post_snap(
                 {"ok": True, "url": self.page.url, "title": self.page.title()}, params

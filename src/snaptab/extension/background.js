@@ -34,7 +34,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.3.0" }));
+    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.4.0" }));
   };
 
   ws.onmessage = async (event) => {
@@ -162,6 +162,7 @@ function waitForTabLoad(tabId, timeoutMs = 20000) {
 function pageSnap(opts) {
   const limit = (opts && opts.limit) || 50;
   const selector = (opts && opts.selector) || null;
+  const includeAll = !!(opts && opts.all);
   const includeHrefs = !!(opts && opts.hrefs);
   const only = (opts && opts.only) ? String(opts.only).toLowerCase() : null;
   const matchRaw = (opts && opts.match) ? String(opts.match) : null;
@@ -169,11 +170,6 @@ function pageSnap(opts) {
   if (matchRaw) {
     try { matchRe = new RegExp(matchRaw, "i"); } catch (_) { matchRe = null; }
   }
-  const root = selector ? document.querySelector(selector) : document;
-  if (!root) return { ok: false, error: `Selector not found: ${selector}`, items: [] };
-
-  document.querySelectorAll("[data-st-ref]").forEach((el) => el.removeAttribute("data-st-ref"));
-
   const query = [
     "a[href]",
     "button",
@@ -191,6 +187,26 @@ function pageSnap(opts) {
     '[role="switch"]',
     '[contenteditable="true"]',
   ].join(",");
+
+  let root = selector ? document.querySelector(selector) : null;
+  let scopedModal = false;
+  if (!root && !selector && !includeAll) {
+    const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const st = window.getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      if (st.display !== "none" && st.visibility !== "hidden" && r.width >= 100 && r.height >= 60 && m.querySelector(query)) {
+        root = m;
+        scopedModal = true;
+        break;
+      }
+    }
+  }
+  if (!root) root = selector ? null : document;
+  if (!root) return { ok: false, error: `Selector not found: ${selector}`, items: [] };
+
+  document.querySelectorAll("[data-st-ref]").forEach((el) => el.removeAttribute("data-st-ref"));
 
   const nodes = Array.from(root.querySelectorAll(query));
   const items = [];
@@ -250,8 +266,8 @@ function pageSnap(opts) {
     el.setAttribute("data-st-ref", String(ref));
 
     const item = { ref, tag };
-    if (type && type !== "text") item.type = type;
-    if (role && role !== tag && role !== "button" && role !== "link") item.role = role;
+    if (type && type !== "text" && !(tag === "button" && type === "button")) item.type = type;
+    if (role && role !== tag && !["button", "link", "listitem", "generic", "presentation", "none"].includes(role)) item.role = role;
     if (label) item.label = label;
     if (placeholder && placeholder !== label) item.placeholder = clean(placeholder, 40);
     if (includeHrefs && tag === "a") {
@@ -269,6 +285,7 @@ function pageSnap(opts) {
     ok: true,
     url: location.href,
     title: clean(document.title, 80),
+    modal: scopedModal,
     total_found: nodes.length,
     shown: items.length,
     items,
@@ -377,7 +394,8 @@ function pageGrep(opts) {
   };
 }
 
-function pageForms() {
+function pageForms(opts) {
+  const includeAll = !!(opts && opts.all);
   document.querySelectorAll("[data-st-ref]").forEach((el) => el.removeAttribute("data-st-ref"));
 
   const query = [
@@ -391,13 +409,29 @@ function pageForms() {
     '[role="switch"]',
   ].join(",");
 
+  let root = document;
+  let scopedModal = false;
+  if (!includeAll) {
+    const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const st = window.getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      if (st.display !== "none" && st.visibility !== "hidden" && r.width >= 100 && r.height >= 60 && m.querySelector(query)) {
+        root = m;
+        scopedModal = true;
+        break;
+      }
+    }
+  }
+
   const clean = (s, maxLen = 60) => {
     if (!s) return "";
     const t = String(s).replace(/\s+/g, " ").trim();
     return t.length > maxLen ? t.slice(0, maxLen - 1) + "…" : t;
   };
 
-  const nodes = Array.from(document.querySelectorAll(query));
+  const nodes = Array.from(root.querySelectorAll(query));
   const fields = [];
   let ref = 0;
 
@@ -590,6 +624,32 @@ function pageInteract(action, params) {
   }
 
   return { ok: false, error: `Unsupported action: ${action}` };
+}
+
+function pageSettle(opts) {
+  return new Promise((resolve) => {
+    const idleMs = Math.max(50, Number((opts && opts.idleMs) || 150));
+    const maxMs = Math.max(idleMs, Number((opts && opts.maxMs) || 3000));
+    let done = false;
+    let idleTimer = null;
+    let maxTimer = null;
+    const observer = new MutationObserver(() => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(finish, idleMs);
+    });
+    function finish() {
+      if (done) return;
+      done = true;
+      observer.disconnect();
+      clearTimeout(idleTimer);
+      clearTimeout(maxTimer);
+      resolve({ ok: true, settled: true });
+    }
+    const target = document.body || document.documentElement;
+    if (target) observer.observe(target, { childList: true, subtree: true, attributes: true });
+    idleTimer = setTimeout(finish, idleMs);
+    maxTimer = setTimeout(finish, maxMs);
+  });
 }
 
 function pageEval(expr) {
@@ -812,6 +872,7 @@ async function handleCommand(op, params) {
         limit: params.limit || 50,
         selector: params.selector || null,
         viewportOnly: !!params.viewport_only,
+        all: !!params.all,
         hrefs: !!params.hrefs,
         match: params.match || null,
         only: params.only || null,
@@ -842,7 +903,7 @@ async function handleCommand(op, params) {
 
   if (op === "forms") {
     const tab = await resolveTab(null, true);
-    return await execInTab(tab.id, pageForms, []);
+    return await execInTab(tab.id, pageForms, [{ all: !!params.all }]);
   }
 
   if (op === "tables") {
@@ -855,7 +916,11 @@ async function handleCommand(op, params) {
   if (["click", "hover", "fill", "type", "select", "press", "scroll"].includes(op)) {
     const tab = await resolveTab(null, true);
     const res = await execInTab(tab.id, pageInteract, [op, params]);
-    if (params.wait_ms) {
+    if (params.settle) {
+      try {
+        await execInTab(tab.id, pageSettle, [{ idleMs: Number(params.idle_ms || 150), maxMs: Number(params.max_ms || 3000) }]);
+      } catch (_) {}
+    } else if (params.wait_ms) {
       await new Promise((r) => setTimeout(r, Number(params.wait_ms)));
     }
     if (op === "click" || op === "press") {
