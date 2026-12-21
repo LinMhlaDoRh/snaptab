@@ -80,6 +80,25 @@ class ExtensionBridge:
             self.stop_event.set()
             return {"ok": True, "message": "bridge stopping"}
 
+        if op == "run":
+            steps = params.get("steps") or []
+            if not isinstance(steps, list):
+                return {"ok": False, "error": "steps must be a list"}
+            last: dict[str, Any] = {"ok": True}
+            completed = 0
+            for idx, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    return {"ok": False, "failed_step": idx, "error": "each step must be a JSON object"}
+                step_op = str(step.get("op") or "")
+                if not step_op or step_op == "run":
+                    return {"ok": False, "failed_step": idx, "error": f"Invalid op at step {idx}: {step_op}"}
+                step_params = {k: v for k, v in step.items() if k != "op"}
+                last = await self.dispatch(step_op, step_params, browser=browser)
+                completed += 1
+                if not last or not last.get("ok", True):
+                    return {"ok": False, "failed_step": idx, "step": step, **(last or {})}
+            return {"ok": True, "steps_completed": completed, "last": last}
+
         name, ws = self._pick_client(browser)
         if ws is None:
             want = f" ({browser})" if browser else ""

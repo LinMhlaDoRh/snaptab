@@ -154,7 +154,20 @@ class BrowserController:
             return p.get_by_text(s[5:], exact=False).first
         return p.locator(s).first
 
+    def _maybe_settle(self, params: dict[str, Any]) -> None:
+        if params.get("settle"):
+            try:
+                self.page.evaluate(
+                    SETTLE_JS,
+                    {"idleMs": int(params.get("idle_ms", 150)), "maxMs": int(params.get("max_ms", 3000))},
+                )
+            except Exception:
+                pass
+        elif params.get("wait_ms"):
+            self.page.wait_for_timeout(int(params["wait_ms"]))
+
     def _attach_post_snap(self, res: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        self._maybe_settle(params)
         if (params.get("diff") or params.get("snap")) and res.get("ok"):
             snap_res = self.execute(
                 "snap",
@@ -218,6 +231,7 @@ class BrowserController:
                     "limit": int(params.get("limit", 50)),
                     "selector": params.get("selector"),
                     "viewportOnly": bool(params.get("viewport_only", False)),
+                    "all": bool(params.get("all", False)),
                     "hrefs": bool(params.get("hrefs", False)),
                     "match": params.get("match"),
                     "only": params.get("only"),
@@ -257,7 +271,7 @@ class BrowserController:
             return {"ok": "error" not in data, **data}
 
         if op == "forms":
-            data = self.page.evaluate(FORMS_JS)
+            data = self.page.evaluate(FORMS_JS, {"all": bool(params.get("all", False))})
             return {"ok": "error" not in data, **data}
 
         if op == "tables":
@@ -276,13 +290,6 @@ class BrowserController:
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
             loc.click(timeout=timeout)
-            if params.get("settle"):
-                try:
-                    self.page.evaluate(SETTLE_JS, {"idleMs": int(params.get("idle_ms", 150)), "maxMs": int(params.get("max_ms", 3000))})
-                except Exception:
-                    pass
-            elif params.get("wait_ms"):
-                self.page.wait_for_timeout(int(params["wait_ms"]))
             return self._attach_post_snap(
                 {"ok": True, "url": self.page.url, "title": self.page.title()}, params
             )
@@ -389,7 +396,7 @@ class BrowserController:
         if op == "upload":
             file_path = str(Path(params["path"]).expanduser().resolve())
             target = str(params.get("target") or "").strip()
-            loc = self._resolve_target(target) if target else self.page.locator('input[type="file"]').first
+            loc = self._resolve_locator(target) if target else self.page.locator('input[type="file"]').first
             loc.set_input_files(file_path, timeout=15000)
             return {"ok": True, "filename": Path(file_path).name, "path": file_path}
 

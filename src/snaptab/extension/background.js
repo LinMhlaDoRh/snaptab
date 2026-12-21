@@ -34,7 +34,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.4.0" }));
+    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.5.0" }));
   };
 
   ws.onmessage = async (event) => {
@@ -92,7 +92,9 @@ connect();
 
 function isInternalUrl(url) {
   if (!url) return true;
-  return /^(chrome|edge|brave|about|chrome-extension):/i.test(url);
+  if (/^(chrome|edge|brave|about|chrome-extension|devtools):/i.test(url)) return true;
+  if (/^file:.*\.pdf(\?|#|$)/i.test(url)) return true;
+  return false;
 }
 
 async function getTabs() {
@@ -130,13 +132,21 @@ async function resolveTab(explicitTabId, requireWeb = false) {
 }
 
 async function execInTab(tabId, func, args = [], world = "ISOLATED") {
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    func,
-    args,
-    world,
-  });
-  return results && results[0] ? results[0].result : null;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func,
+      args,
+      world,
+    });
+    return results && results[0] ? results[0].result : null;
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (/showing error page/i.test(msg)) {
+      throw new Error("Active tab is showing a browser error page. Switch tabs (`snaptab --attach tabs` then `tab <idx>`) or run `snaptab --attach reload`.");
+    }
+    throw err;
+  }
 }
 
 function waitForTabLoad(tabId, timeoutMs = 20000) {
@@ -207,10 +217,10 @@ function pageSnap(opts) {
   if (!root) return { ok: false, error: `Selector not found: ${selector}`, items: [] };
 
   document.querySelectorAll("[data-st-ref]").forEach((el) => el.removeAttribute("data-st-ref"));
+  window.__stRefMeta = {};
 
   const nodes = Array.from(root.querySelectorAll(query));
   const items = [];
-  const seen = new Set();
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
 
@@ -227,17 +237,21 @@ function pageSnap(opts) {
     if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
+    if (rect.bottom <= 0 || rect.right <= 0) continue;
+    if (style.clip === "rect(0px, 0px, 0px, 0px)" || style.clipPath === "inset(50%)") continue;
 
     const inView = rect.bottom >= 0 && rect.top <= vh * 2 && rect.right >= 0 && rect.left <= vw;
     if (opts && opts.viewportOnly && !inView) continue;
 
-    const tag = el.tagName.toLowerCase();
+    let tag = el.tagName.toLowerCase();
     const type = el.getAttribute("type") || "";
     const role = el.getAttribute("role") || "";
     const aria = el.getAttribute("aria-label") || el.getAttribute("title") || "";
     const placeholder = el.getAttribute("placeholder") || "";
     const text = clean(el.innerText || el.textContent || aria || el.getAttribute("alt") || "");
     const label = text || clean(aria) || clean(placeholder);
+
+    if (!includeAll && tag === "a" && /^(skip to |jump to |accessibility help)/i.test(label)) continue;
 
     const isInputLike = tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable;
     const isInputRole = ["textbox", "combobox", "checkbox", "radio", "switch"].includes(role);
@@ -258,17 +272,24 @@ function pageSnap(opts) {
       if (!hit) continue;
     }
 
-    const dedupKey = isInputLike ? "" : `${tag}|${role}|${label}`;
-    if (dedupKey && seen.has(dedupKey)) continue;
-    if (dedupKey) seen.add(dedupKey);
+    if ((tag === "div" || tag === "span") && role === "button") tag = "button";
+    else if ((tag === "div" || tag === "span") && role === "link") tag = "a";
+    else if ((tag === "div" || tag === "span") && role === "textbox") tag = "input";
 
     ref += 1;
     el.setAttribute("data-st-ref", String(ref));
+    window.__stRefMeta[String(ref)] = {
+      tag: el.tagName.toLowerCase(),
+      role,
+      label: label.toLowerCase(),
+      name: (el.getAttribute("name") || el.id || "").toLowerCase(),
+    };
 
     const item = { ref, tag };
     if (type && type !== "text" && !(tag === "button" && type === "button")) item.type = type;
-    if (role && role !== tag && !["button", "link", "listitem", "generic", "presentation", "none"].includes(role)) item.role = role;
-    if (label) item.label = label;
+    if (role && role !== tag && !["button", "link", "textbox", "listitem", "generic", "presentation", "none"].includes(role)) item.role = role;
+    const cleanVal = clean(valRaw, 40);
+    if (label && label !== cleanVal) item.label = label;
     if (placeholder && placeholder !== label) item.placeholder = clean(placeholder, 40);
     if (includeHrefs && tag === "a") {
       if (hrefRaw && !hrefRaw.startsWith("javascript:")) item.href = clean(hrefRaw, 80);
@@ -297,7 +318,17 @@ function pageText(opts) {
   const selector = (opts && opts.selector) || null;
   let root = selector ? document.querySelector(selector) : null;
   if (!root && !selector) {
-    root = document.querySelector('main, article, [role="main"]') || document.body;
+    const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const st = window.getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      if (st.display !== "none" && st.visibility !== "hidden" && r.width >= 100 && r.height >= 60 && (m.innerText || "").trim().length > 10) {
+        root = m;
+        break;
+      }
+    }
+    if (!root) root = document.querySelector('main, article, [role="main"]') || document.body;
   }
   if (!root) {
     return { ok: false, error: `Selector not found: ${selector}`, url: location.href, title: document.title, text: "" };
@@ -332,7 +363,17 @@ function pageGrep(opts) {
   const selector = (opts && opts.selector) || null;
   let root = selector ? document.querySelector(selector) : null;
   if (!root && !selector) {
-    root = document.querySelector('main, article, [role="main"]') || document.body;
+    const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const st = window.getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      if (st.display !== "none" && st.visibility !== "hidden" && r.width >= 100 && r.height >= 60 && (m.innerText || "").trim().length > 10) {
+        root = m;
+        break;
+      }
+    }
+    if (!root) root = document.querySelector('main, article, [role="main"]') || document.body;
   }
   if (!root) {
     return { ok: false, error: `Selector not found: ${selector}`, url: location.href, title: document.title, lines: [] };
@@ -521,11 +562,33 @@ function pageTables(opts) {
 }
 
 function pageInteract(action, params) {
+  let healed = false;
   function findEl(target) {
     if (target == null) return document.activeElement;
     let s = String(target).trim();
     if (s.startsWith("@")) s = s.slice(1);
-    if (/^\d+$/.test(s)) return document.querySelector(`[data-st-ref="${s}"]`);
+    if (/^\d+$/.test(s)) {
+      const direct = document.querySelector(`[data-st-ref="${s}"]`);
+      if (direct && direct.isConnected) return direct;
+      // Stale-ref auto-healing: if React re-rendered the DOM, re-match cached (tag, label/name)
+      const meta = window.__stRefMeta && window.__stRefMeta[s];
+      if (meta && (meta.label || meta.name)) {
+        const cands = Array.from(document.querySelectorAll(meta.tag || "*")).filter((el) => {
+          const st = window.getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          if (st.display === "none" || st.visibility === "hidden" || r.width < 2 || r.height < 2) return false;
+          if (meta.name && (el.getAttribute("name") || el.id || "").toLowerCase() === meta.name) return true;
+          const t = (el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().toLowerCase();
+          return meta.label && t === meta.label;
+        });
+        if (cands.length === 1) {
+          cands[0].setAttribute("data-st-ref", s);
+          healed = true;
+          return cands[0];
+        }
+      }
+      return null;
+    }
     if (s.startsWith("text=")) {
       const needle = s.slice(5).toLowerCase();
       const all = document.querySelectorAll("a, button, [role='button'], [role='link'], input, label, span, div");
@@ -568,7 +631,10 @@ function pageInteract(action, params) {
   const target = params.ref != null ? params.ref : params.target;
   const el = findEl(target);
   if (!el && action !== "press") {
-    return { ok: false, error: `Element not found: ${target}` };
+    const refKey = String(target || "").replace(/^@/, "");
+    const meta = window.__stRefMeta && window.__stRefMeta[refKey];
+    const hint = meta && meta.label ? ` (stale ref for "${meta.label}"; run snap to refresh)` : " (run snap to refresh @refs)";
+    return { ok: false, error: `Element not found: ${target}${hint}` };
   }
   const active = el || document.activeElement || document.body;
 
@@ -646,7 +712,7 @@ function pageSettle(opts) {
       resolve({ ok: true, settled: true });
     }
     const target = document.body || document.documentElement;
-    if (target) observer.observe(target, { childList: true, subtree: true, attributes: true });
+    if (target) observer.observe(target, { childList: true, subtree: true });
     idleTimer = setTimeout(finish, idleMs);
     maxTimer = setTimeout(finish, maxMs);
   });
@@ -751,6 +817,11 @@ async function handleCommand(op, params) {
       tabs: tabs.length,
       url: cur ? cur.url || "" : "",
     };
+  }
+
+  if (op === "reload_extension") {
+    setTimeout(() => { try { chrome.runtime.reload(); } catch (_) {} }, 150);
+    return { ok: true, reloading: true };
   }
 
   if (op === "tabs") {

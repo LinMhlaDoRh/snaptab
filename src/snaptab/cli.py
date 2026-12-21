@@ -330,8 +330,9 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         from snaptab.cache import check_or_store
 
         raw_txt = str(res.get("text") or "")
+        sel_key = str(res.get("_selector") or "")
         cached = check_or_store(
-            f"text:{res.get('url', '')}",
+            f"text:{res.get('url', '')}:{sel_key}",
             raw_txt,
             max_chars=max(len(raw_txt), 3500),
             allow_dedup=not full_urls,
@@ -759,6 +760,13 @@ def main() -> None:
         from snaptab.setup_cmd import run_setup
 
         res = run_setup(ensure_bridge_fn=_ensure_bridge, open_folder=bool(args.open_folder))
+        br = res.get("bridge") or {}
+        if br.get("connected"):
+            for bname in br.get("browsers") or []:
+                try:
+                    _post(DEFAULT_BRIDGE_HTTP_PORT, "reload_extension", {}, timeout=1.5, browser=bname)
+                except Exception:
+                    pass
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False))
         else:
@@ -993,6 +1001,18 @@ def main() -> None:
         from snaptab.web import format_native_read, grep_lines, read_url_native, truncate_text
 
         if not args.browser and not is_attach:
+            if not args.full and not args.grep and not args.subtitles:
+                from snaptab.cache import get_fresh_cached
+
+                norm_url = args.url if "://" in args.url else f"https://{args.url}"
+                fresh = get_fresh_cached(f"read:{norm_url}", ttl_seconds=60.0)
+                if fresh:
+                    if args.as_json:
+                        print(json.dumps({"ok": True, **fresh}, ensure_ascii=False))
+                    else:
+                        hdr = f"[{fresh.get('source', 'cache')}] {fresh.get('title', '')} | {fresh.get('url', norm_url)}"
+                        print(f"{hdr}\n---\n{fresh['text']}")
+                    sys.exit(0)
             native_res = read_url_native(args.url, subtitles=bool(args.subtitles))
             if native_res.get("ok"):
                 if args.as_json:
@@ -1009,6 +1029,11 @@ def main() -> None:
                             str(native_res.get("text") or "").strip(),
                             max_chars=args.max_chars,
                             allow_dedup=not bool(args.full),
+                            meta={
+                                "title": native_res.get("title", ""),
+                                "url": native_res.get("url", args.url),
+                                "source": native_res.get("source", "web"),
+                            },
                         )
                         print(f"{hdr}\n---\n{cached['text']}")
                 sys.exit(0)
@@ -1221,6 +1246,8 @@ def main() -> None:
         res = _post(DEFAULT_BRIDGE_HTTP_PORT, op_to_send, params, browser=args.attach_browser)
     else:
         res = _post(port, op_to_send, params)
+    if op_to_send == "text" and isinstance(res, dict) and params.get("selector"):
+        res["_selector"] = params["selector"]
     sys.exit(_print_result(op_to_send, res, args.as_json, full_urls=bool(getattr(args, "full", False))))
 
 

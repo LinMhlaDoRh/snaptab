@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0 — 2026-12-21
+
+- **Zero-indirect-token-burn hardening & bug fixes**:
+  - **Fixed `daemon.py` `upload --target` crash** (`_resolve_target` → `_resolve_locator`) and added full `--all` / `--settle` parity across `click`, `fill`, `type`, `press`, and `select`.
+  - **Fixed `bridge.py` batch `run` & `macro` post-processing**: `run` now dispatches each step through `ExtensionBridge.dispatch()`, so `--diff`, repeated-item collapsing, and `screenshot` disk-saving (preventing raw base64 PNG dumps) work identically inside batches and macros.
+  - **Fixed `MutationObserver` animation timeout** (inspired by `browser-use/jev-ultrafast`): Removed `attributes: true` from `pageSettle`/`SETTLE_JS` so CSS animations never stall `--settle`.
+  - **Safe information-theoretic collapsing**: Preserves distinct 2–3 word choices (e.g. `"Sign in with Google / GitHub / Apple"`) while collapsing exact duplicates (`threshold=3`) and 5+ word feed patterns (`threshold=4`), and assigns every visible button a clickable `@ref` instead of silently dropping duplicates.
+  - **Stale-`@ref` auto-healing & Unix Rule-of-Repair hints**: Caches element metadata in-page so React re-renders auto-heal stale refs in 0 extra turns, and gives clear repair hints when elements vanish.
+  - **Data-Token cleanup**: Filters offscreen / `sr-only` skip-links (`Skip to main content`), maps `<div role="button">` → `btn`, drops duplicate `label === value`, and scopes `text`/`grep` to active modals.
+  - **60-second zero-network TTL cache on `snaptab read`** (~12× faster repeat reads) and `--selector`-scoped `text` cache keys.
+  - **Automatic extension hot-reload** on `snaptab setup` (`reload_extension` op) and safer PDF/error-page tab handling.
+
 ## 0.4.0 — 2026-12-19
 
 - **~3× faster `--attach` commands**: Removed the unconditional `discover_cdp_url()` probe (`127.0.0.1:9333`) from the Extension Bridge hot path, cutting ~1,000 ms of Windows loopback stall from every `--attach` call.

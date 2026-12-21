@@ -53,12 +53,39 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:10]
 
 
+def get_fresh_cached(key: str, ttl_seconds: float = 60.0) -> dict[str, Any] | None:
+    """Return a ~13-token UNCHANGED hit without hitting the network if cached within ttl_seconds."""
+    index = _load_index()
+    prev = index.get(key)
+    if not prev:
+        return None
+    ts = float(prev.get("ts") or 0)
+    if (time.time() - ts) > ttl_seconds:
+        return None
+    h = str(prev.get("hash") or "")
+    chars = int(prev.get("chars") or 0)
+    cache_file = CACHE_DIR / f"{h}.txt"
+    if not h or not cache_file.is_file():
+        return None
+    return {
+        "deduped": True,
+        "fresh_ttl": True,
+        "hash": h,
+        "cache_path": str(cache_file),
+        "title": prev.get("title", ""),
+        "url": prev.get("url", ""),
+        "source": prev.get("source", "cache"),
+        "text": f"UNCHANGED #{h} ({chars} chars cached at {cache_file}; pass --full or --grep)",
+    }
+
+
 def check_or_store(
     key: str,
     text: str,
     *,
     max_chars: int = 3500,
     allow_dedup: bool = True,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deduplicate repeat outputs and spill large payloads to disk.
 
@@ -73,11 +100,12 @@ def check_or_store(
     prev = index.get(key)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = CACHE_DIR / f"{h}.txt"
+    extra_meta = {k: v for k, v in (meta or {}).items() if v}
 
     if allow_dedup and prev and prev.get("hash") == h and len(text) >= 240:
         if not cache_file.is_file():
             cache_file.write_text(text, encoding="utf-8")
-        index[key] = {"hash": h, "chars": len(text), "ts": time.time()}
+        index[key] = {"hash": h, "chars": len(text), "ts": time.time(), **extra_meta}
         _save_index(index)
         return {
             "deduped": True,
@@ -99,7 +127,7 @@ def check_or_store(
         cache_file.write_text(text, encoding="utf-8")
         spilled = str(cache_file)
 
-    index[key] = {"hash": h, "chars": len(text), "ts": time.time()}
+    index[key] = {"hash": h, "chars": len(text), "ts": time.time(), **extra_meta}
     _save_index(index)
     return {
         "deduped": False,

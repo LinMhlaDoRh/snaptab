@@ -75,17 +75,22 @@ SNAP_JS = r"""
     }
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
+    // Skip offscreen / sr-only skip-links that waste top slots
+    if (rect.bottom <= 0 || rect.right <= 0) continue;
+    if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(50%)') continue;
 
     const inView = rect.bottom >= 0 && rect.top <= vh * 2 && rect.right >= 0 && rect.left <= vw;
     if (opts && opts.viewportOnly && !inView) continue;
 
-    const tag = el.tagName.toLowerCase();
+    let tag = el.tagName.toLowerCase();
     const type = el.getAttribute('type') || '';
     const role = el.getAttribute('role') || '';
     const aria = el.getAttribute('aria-label') || el.getAttribute('title') || '';
     const placeholder = el.getAttribute('placeholder') || '';
     const text = clean(el.innerText || el.textContent || aria || el.getAttribute('alt') || '');
     const label = text || clean(aria) || clean(placeholder);
+
+    if (!includeAll && tag === 'a' && /^(skip to |jump to |accessibility help)/i.test(label)) continue;
 
     const isInputLike = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
     const isInputRole = ['textbox', 'combobox', 'checkbox', 'radio', 'switch'].includes(role);
@@ -106,17 +111,19 @@ SNAP_JS = r"""
       if (!hit) continue;
     }
 
-    const dedupKey = isInputLike ? '' : `${tag}|${role}|${label}`;
-    if (dedupKey && seen.has(dedupKey)) continue;
-    if (dedupKey) seen.add(dedupKey);
+    // Normalize generic containers with semantic ARIA roles (Norman affordances)
+    if ((tag === 'div' || tag === 'span') && role === 'button') tag = 'button';
+    else if ((tag === 'div' || tag === 'span') && role === 'link') tag = 'a';
+    else if ((tag === 'div' || tag === 'span') && role === 'textbox') tag = 'input';
 
     ref += 1;
     el.setAttribute('data-st-ref', String(ref));
 
     const item = { ref, tag };
     if (type && type !== 'text' && !(tag === 'button' && type === 'button')) item.type = type;
-    if (role && role !== tag && !['button', 'link', 'listitem', 'generic', 'presentation', 'none'].includes(role)) item.role = role;
-    if (label) item.label = label;
+    if (role && role !== tag && !['button', 'link', 'textbox', 'listitem', 'generic', 'presentation', 'none'].includes(role)) item.role = role;
+    const cleanVal = clean(valRaw, 40);
+    if (label && label !== cleanVal) item.label = label;
     if (placeholder && placeholder !== label) item.placeholder = clean(placeholder, 40);
     if (includeHrefs && tag === 'a') {
       if (hrefRaw && !hrefRaw.startsWith('javascript:')) {
@@ -407,7 +414,7 @@ SETTLE_JS = r"""
   }
   const target = document.body || document.documentElement;
   if (target) {
-    observer.observe(target, { childList: true, subtree: true, attributes: true });
+    observer.observe(target, { childList: true, subtree: true });
   }
   idleTimer = setTimeout(finish, idleMs);
   maxTimer = setTimeout(finish, maxMs);
@@ -415,7 +422,14 @@ SETTLE_JS = r"""
 """
 
 
-def _collapse_key(item: dict[str, Any]) -> str | None:
+def _collapse_key(item: dict[str, Any]) -> tuple[str, int] | None:
+    """Return (group_key, min_threshold) or None.
+
+    Information-theoretic safety rule:
+    - Exact identical labels (e.g. 'Add to cart' x5) collapse at threshold=3.
+    - 4+ word prefix matches (e.g. 'Open control menu for post by ...') collapse at threshold=4.
+    - Distinct 2-3 word choices (e.g. 'Sign in with Google / GitHub / Apple') are NEVER collapsed!
+    """
     tag = str(item.get("tag") or "")
     if tag in ("input", "textarea", "select"):
         return None
@@ -423,29 +437,31 @@ def _collapse_key(item: dict[str, Any]) -> str | None:
     if not label:
         return None
     words = label.split()
-    if len(words) >= 3:
-        prefix = " ".join(words[:3])
-    else:
-        prefix = label
-    return f"{tag}|{prefix}"
+    if len(words) >= 5:
+        return (f"prefix:{tag}|{' '.join(words[:4])}", 4)
+    return (f"exact:{tag}|{label}", 3)
 
 
 def collapse_repeated_items(items: list[dict[str, Any]], threshold: int = 3) -> list[dict[str, Any]]:
-    """Collapse repeated sibling action patterns (e.g., feed/grid buttons) into 1 compact line."""
+    """Collapse repeated sibling action patterns without hiding distinct choices."""
     groups: dict[str, list[dict[str, Any]]] = {}
+    thresholds: dict[str, int] = {}
     for it in items:
-        key = _collapse_key(it)
-        if key:
+        res = _collapse_key(it)
+        if res:
+            key, min_t = res
             groups.setdefault(key, []).append(it)
+            thresholds[key] = max(threshold, min_t)
 
-    collapsed_keys = {k for k, v in groups.items() if len(v) >= threshold}
+    collapsed_keys = {k for k, v in groups.items() if len(v) >= thresholds[k]}
     if not collapsed_keys:
         return items
 
     emitted: set[str] = set()
     out: list[dict[str, Any]] = []
     for it in items:
-        key = _collapse_key(it)
+        res = _collapse_key(it)
+        key = res[0] if res else None
         if key and key in collapsed_keys:
             if key in emitted:
                 continue
