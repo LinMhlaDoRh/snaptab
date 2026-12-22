@@ -663,9 +663,52 @@ function pageInteract(action, params) {
     active.focus && active.focus();
     const isCE = active.isContentEditable || active.getAttribute("contenteditable") === "true";
     if (isCE) {
-      if (action === "fill" || params.clear) active.textContent = "";
-      document.execCommand("insertText", false, text);
-      active.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+      const isSlate = active.hasAttribute("data-slate-editor") || !!active.closest("[data-slate-editor]");
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(active);
+        if (action === "type" && !params.clear) range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (isSlate) {
+        if ((action === "fill" || params.clear) && (active.innerText || "").trim()) {
+          active.dispatchEvent(new InputEvent("beforeinput", {
+            inputType: "deleteContentBackward",
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          }));
+        }
+        const dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        active.dispatchEvent(new InputEvent("beforeinput", {
+          inputType: "insertFromPaste",
+          dataTransfer: dt,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        }));
+      } else {
+        if (action === "fill" || params.clear) {
+          document.execCommand("selectAll", false, null);
+          document.execCommand("delete", false, null);
+        }
+        const ok = document.execCommand("insertText", false, text);
+        if (!ok) {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", text);
+          active.dispatchEvent(new InputEvent("beforeinput", {
+            inputType: "insertFromPaste",
+            dataTransfer: dt,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+          }));
+        }
+        active.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+      }
     } else {
       const nextVal = action === "type" && !params.clear ? (active.value || "") + text : text;
       setNativeValue(active, nextVal);
