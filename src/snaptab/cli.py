@@ -146,7 +146,13 @@ def _print_desktop_result(op: str, res: dict[str, Any], as_json: bool) -> int:
         wins = res.get("windows") or []
         print(f"WINDOWS {len(wins)}")
         for w in wins:
-            print(f"[{w['index']}] {_short_text(w.get('title', ''), 60)} | proc={w.get('proc')} pid={w.get('pid')}")
+            flags = []
+            if w.get("hidden"):
+                flags.append("tray")
+            if w.get("elevated"):
+                flags.append("elevated")
+            tag = f" [{' '.join(flags)}]" if flags else ""
+            print(f"[{w['index']}] {_short_text(w.get('title', ''), 60)} | proc={w.get('proc')} pid={w.get('pid')}{tag}")
         if not wins and os.name == "nt" and not _desktop_status():
             print("Hint: If running inside a sandboxed agent, run `snaptab app autostart` (or `snaptab app daemon`) once in a normal Windows PowerShell window.")
     elif op == "installed":
@@ -648,7 +654,8 @@ def build_parser() -> argparse.ArgumentParser:
     asp.add_argument("target")
     asp = app_sub.add_parser("close", help="Gracefully close a desktop window")
     asp.add_argument("window")
-    app_sub.add_parser("daemon", help="Run user-session Windows UIA desktop daemon on 127.0.0.1:19227")
+    asp = app_sub.add_parser("daemon", help="Run user-session Windows UIA desktop daemon on 127.0.0.1:19227")
+    asp.add_argument("--elevated", action="store_true", help="Launch daemon elevated via Windows UAC prompt to control Administrator apps")
     asp = app_sub.add_parser("autostart", help="Install or remove Windows Startup shortcut for `snaptab app daemon`")
     asp.add_argument("--remove", action="store_true", help="Remove the Startup shortcut")
     app_sub.add_parser("status", help="Check Windows UIA desktop daemon status")
@@ -835,6 +842,22 @@ def main() -> None:
     if args.cmd == "app":
         acmd = args.app_cmd
         if acmd == "daemon":
+            if getattr(args, "elevated", False) and os.name == "nt":
+                import ctypes
+
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    sys.executable,
+                    "-m snaptab.cli app daemon",
+                    None,
+                    1,
+                )
+                if rc <= 32:
+                    print("ERROR: UAC elevation was cancelled or failed.", file=sys.stderr)
+                    sys.exit(1)
+                print(f"OK launched elevated desktop UIA daemon on 127.0.0.1:{DEFAULT_DESKTOP_PORT}")
+                sys.exit(0)
             from snaptab.desktop import run_desktop_daemon
 
             run_desktop_daemon(port=DEFAULT_DESKTOP_PORT)

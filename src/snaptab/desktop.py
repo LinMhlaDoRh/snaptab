@@ -53,24 +53,147 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type @"
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
+
+public class SnapTabWinInfo {
+    public long Hwnd;
+    public int Pid;
+    public string Proc;
+    public string Title;
+    public bool Hidden;
+    public bool Elevated;
+}
+
 public class SnapTabWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr hObject);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+
+    private static readonly HashSet<string> SkipClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "IME", "MSCTFIME UI", "GDI+ Hook Window Class", "tooltips_class32", "ComboLBox",
+        "DIEmWin", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow", "DummyDWMListenerWindow", "EdgeUiInputTopWndClass",
+        "ApplicationManager_ImmersiveShellWindow"
+    };
+
+    public static bool IsProcessElevatedBlocked(uint pid) {
+        IntPtr h = OpenProcess(0x0400, false, pid); // PROCESS_QUERY_INFORMATION
+        if (h == IntPtr.Zero) return true;
+        CloseHandle(h);
+        return false;
+    }
+
+    public static List<SnapTabWinInfo> FindWindows(bool includeHidden) {
+        var visible = new List<SnapTabWinInfo>();
+        var hidden = new List<SnapTabWinInfo>();
+        var procNames = new Dictionary<int, string>();
+        foreach (var p in Process.GetProcesses()) {
+            try { procNames[p.Id] = p.ProcessName; } catch {}
+        }
+        var seenVisiblePids = new HashSet<int>();
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (pid == 0) return true;
+
+            var titleSb = new StringBuilder(512);
+            if (GetWindowText(h, titleSb, 512) <= 0) return true;
+            string title = titleSb.ToString().Trim();
+            if (string.IsNullOrEmpty(title)) return true;
+
+            var clsSb = new StringBuilder(256);
+            GetClassName(h, clsSb, 256);
+            string cls = clsSb.ToString();
+            if (SkipClasses.Contains(cls) || cls.StartsWith(".NET-BroadcastEventWindow", StringComparison.OrdinalIgnoreCase) || cls.Contains("tooltips_class32")) return true;
+            if (title.Equals("Default IME", StringComparison.OrdinalIgnoreCase) || title.Equals("MSCTFIME UI", StringComparison.OrdinalIgnoreCase) || title.StartsWith("GDI+ Window", StringComparison.OrdinalIgnoreCase)) return true;
+
+            bool vis = IsWindowVisible(h);
+            int style = GetWindowLong(h, -16);   // GWL_STYLE
+            int exStyle = GetWindowLong(h, -20); // GWL_EXSTYLE
+            bool hasCaption = (style & 0x00C00000) == 0x00C00000;
+            bool isTool = (exStyle & 0x00000080) != 0;
+            if (!vis) {
+                if (!includeHidden || !hasCaption || isTool) return true;
+            }
+
+            string proc = procNames.ContainsKey((int)pid) ? procNames[(int)pid] : ("pid-" + pid);
+            string key = pid + "|" + title;
+            if (!seenKeys.Add(key)) return true;
+
+            var info = new SnapTabWinInfo {
+                Hwnd = h.ToInt64(),
+                Pid = (int)pid,
+                Proc = proc,
+                Title = title,
+                Hidden = !vis,
+                Elevated = IsProcessElevatedBlocked(pid)
+            };
+            if (vis) {
+                seenVisiblePids.Add((int)pid);
+                visible.Add(info);
+            } else {
+                hidden.Add(info);
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        // Include hidden tray windows only for processes that do not already have a visible main window
+        foreach (var hWin in hidden) {
+            if (!seenVisiblePids.Contains(hWin.Pid)) {
+                visible.Add(hWin);
+            }
+        }
+        return visible;
+    }
+
+    public static SnapTabWinInfo MatchWindow(List<SnapTabWinInfo> wins, string query) {
+        if (wins == null || wins.Count == 0) return null;
+        string q = (query ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(q)) return wins[0];
+        string qNoExe = q.EndsWith(".exe") ? q.Substring(0, q.Length - 4) : q;
+        // Tier 1: exact PID or exact process name
+        foreach (var w in wins) {
+            if (w.Pid.ToString() == q || w.Proc.ToLowerInvariant() == q || w.Proc.ToLowerInvariant() == qNoExe) return w;
+        }
+        // Tier 2: process name substring
+        foreach (var w in wins) {
+            if (w.Proc.ToLowerInvariant().Contains(qNoExe)) return w;
+        }
+        // Tier 3: window title substring
+        foreach (var w in wins) {
+            if (w.Title.ToLowerInvariant().Contains(q)) return w;
+        }
+        return null;
+    }
+
     public static bool ForceForeground(IntPtr hWnd) {
         if (hWnd == IntPtr.Zero) return false;
-        if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
+        if (!IsWindowVisible(hWnd)) ShowWindow(hWnd, 5); // SW_SHOW (restores tray-hidden windows)
+        if (IsIconic(hWnd)) ShowWindow(hWnd, 9);         // SW_RESTORE
         IntPtr fg = GetForegroundWindow();
         if (fg == hWnd) return true;
-        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, IntPtr.Zero) : 0;
+        uint fgPid;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
         uint curTid = GetCurrentThreadId();
         bool attached = false;
         if (fgTid != 0 && fgTid != curTid) {
@@ -81,6 +204,7 @@ public class SnapTabWin32 {
         if (attached) AttachThreadInput(curTid, fgTid, false);
         return ok;
     }
+
     public static void ClickAt(int x, int y) {
         SetCursorPos(x, y);
         mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
@@ -99,10 +223,17 @@ def _run_ps_json(script: str, timeout: float = 20.0) -> dict[str, Any]:
         }
     ps_exe = shutil.which("powershell") or shutil.which("pwsh") or "powershell.exe"
     full_script = _PS_UIA_PREAMBLE + "\n" + script
-    encoded = base64.b64encode(full_script.encode("utf-16le")).decode("ascii")
+    import tempfile
+
+    tmp_path: str | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".ps1", encoding="utf-8-sig", delete=False
+        ) as tf:
+            tf.write(full_script)
+            tmp_path = tf.name
         proc = subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tmp_path],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -111,6 +242,12 @@ def _run_ps_json(script: str, timeout: float = 20.0) -> dict[str, Any]:
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"Desktop UIA command timed out after {timeout}s"}
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()
     if out:
@@ -282,17 +419,20 @@ class DesktopController:
 
         if op == "windows":
             script = r"""
-$procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
+$wins = [SnapTabWin32]::FindWindows($true)
 $list = @()
 $idx = 0
-foreach ($p in $procs) {
-    $list += [ordered]@{
+foreach ($w in $wins) {
+    $entry = [ordered]@{
         index = $idx
-        pid = $p.Id
-        proc = $p.ProcessName
-        title = $p.MainWindowTitle
-        hwnd = [int64]$p.MainWindowHandle
+        pid = $w.Pid
+        proc = $w.Proc
+        title = $w.Title
+        hwnd = $w.Hwnd
     }
+    if ($w.Hidden) { $entry["hidden"] = $true }
+    if ($w.Elevated) { $entry["elevated"] = $true }
+    $list += $entry
     $idx++
 }
 [ordered]@{ ok = $true; count = $list.Count; windows = $list } | ConvertTo-Json -Depth 4 -Compress
@@ -305,19 +445,16 @@ foreach ($p in $procs) {
                 return {"ok": False, "error": "Missing window name/PID to focus"}
             script = f"""
 $q = {json.dumps(query)}.ToLower()
-$procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
-$hit = $null
-foreach ($p in $procs) {{
-    if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
-        $hit = $p; break
-    }}
-}}
+$wins = [SnapTabWin32]::FindWindows($true)
+$hit = [SnapTabWin32]::MatchWindow($wins, $q)
 if (-not $hit) {{
-    [ordered]@{{ ok = $false; error = "No open window matching '{query}'" }} | ConvertTo-Json -Compress
+    [ordered]@{{ ok = $false; error = "No open or tray window matching '{query}'" }} | ConvertTo-Json -Compress
+}} elseif ($hit.Elevated) {{
+    [ordered]@{{ ok = $false; error = "Target '$($hit.Proc)' (pid=$($hit.Pid)) is running elevated as Administrator (Windows UIPI blocks non-elevated control). Run 'snaptab app daemon --elevated' (approves UAC once) or run '$($hit.Proc)' without Administrator privileges." }} | ConvertTo-Json -Compress
 }} else {{
-    [SnapTabWin32]::ShowWindow($hit.MainWindowHandle, 9) | Out-Null
-    [SnapTabWin32]::SetForegroundWindow($hit.MainWindowHandle) | Out-Null
-    [ordered]@{{ ok = $true; pid = $hit.Id; proc = $hit.ProcessName; title = $hit.MainWindowTitle }} | ConvertTo-Json -Compress
+    $hwnd = [IntPtr]$hit.Hwnd
+    [SnapTabWin32]::ForceForeground($hwnd) | Out-Null
+    [ordered]@{{ ok = $true; pid = $hit.Pid; proc = $hit.Proc; title = $hit.Title; restored_from_tray = $hit.Hidden }} | ConvertTo-Json -Compress
 }}
 """
             return _run_ps_json(script)
@@ -387,13 +524,15 @@ if (-not $hit) {{
             script = f"""
 $q = {json.dumps(win_q)}.ToLower()
 if ($q) {{
-    $procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
-    foreach ($p in $procs) {{
-        if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
-            [SnapTabWin32]::ForceForeground($p.MainWindowHandle) | Out-Null
-            Start-Sleep -Milliseconds 120
-            break
+    $wins = [SnapTabWin32]::FindWindows($true)
+    $w = [SnapTabWin32]::MatchWindow($wins, $q)
+    if ($w) {{
+        if ($w.Elevated) {{
+            [ordered]@{{ ok = $false; error = "Target '$($w.Proc)' is elevated as Administrator (Windows UIPI blocks non-elevated keys). Run 'snaptab app daemon --elevated' to approve UAC once." }} | ConvertTo-Json -Compress
+            exit 0
         }}
+        [SnapTabWin32]::ForceForeground([IntPtr]$w.Hwnd) | Out-Null
+        Start-Sleep -Milliseconds 120
     }}
 }}
 [System.Windows.Forms.SendKeys]::SendWait({json.dumps(sk)})
@@ -420,20 +559,25 @@ $winTitle = ""
 $winPid = 0
 $winProc = ""
 if ($q) {{
-    $procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
-    foreach ($p in $procs) {{
-        if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
-            $targetEl = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-            $winTitle = $p.MainWindowTitle
-            $winPid = $p.Id
-            $winProc = $p.ProcessName
-            break
-        }}
-    }}
-    if (-not $targetEl) {{
-        [ordered]@{{ ok = $false; error = "No open window matching '{window_q}'" }} | ConvertTo-Json -Compress
+    $wins = [SnapTabWin32]::FindWindows($true)
+    $hitWin = [SnapTabWin32]::MatchWindow($wins, $q)
+    if (-not $hitWin) {{
+        [ordered]@{{ ok = $false; error = "No open or tray window matching '{window_q}'" }} | ConvertTo-Json -Compress
         exit 0
     }}
+    if ($hitWin.Elevated) {{
+        [ordered]@{{ ok = $false; error = "Target '$($hitWin.Proc)' (pid=$($hitWin.Pid)) is running elevated as Administrator (Windows UIPI blocks non-elevated UIA). Run 'snaptab app daemon --elevated' (approves UAC once) or run '$($hitWin.Proc)' without Administrator privileges." }} | ConvertTo-Json -Compress
+        exit 0
+    }}
+    $hwnd = [IntPtr]$hitWin.Hwnd
+    if ($hitWin.Hidden) {{
+        [SnapTabWin32]::ForceForeground($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 200
+    }}
+    $targetEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $winTitle = $hitWin.Title
+    $winPid = $hitWin.Pid
+    $winProc = $hitWin.Proc
 }} else {{
     $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
     if ($focused) {{
@@ -587,15 +731,18 @@ $submit = ${str(submit).lower()}
 
 $targetWin = $null
 $winTitle = ""
-$procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
-foreach ($p in $procs) {{
-    if (-not $q -or $p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
-        $targetWin = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-        $winTitle = $p.MainWindowTitle
-        [SnapTabWin32]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
-        [SnapTabWin32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-        break
+$wins = [SnapTabWin32]::FindWindows($true)
+$w = [SnapTabWin32]::MatchWindow($wins, $q)
+if ($w) {{
+    if ($w.Elevated) {{
+        [ordered]@{{ ok = $false; error = "Target '$($w.Proc)' (pid=$($w.Pid)) is running elevated as Administrator (Windows UIPI blocks non-elevated UIA). Run 'snaptab app daemon --elevated' (approves UAC once) or run '$($w.Proc)' without Administrator privileges." }} | ConvertTo-Json -Compress
+        exit 0
     }}
+    $hwnd = [IntPtr]$w.Hwnd
+    [SnapTabWin32]::ForceForeground($hwnd) | Out-Null
+    if ($w.Hidden) {{ Start-Sleep -Milliseconds 200 }}
+    $targetWin = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $winTitle = $w.Title
 }}
 if (-not $targetWin) {{
     [ordered]@{{ ok = $false; error = "Target window not found" }} | ConvertTo-Json -Compress
