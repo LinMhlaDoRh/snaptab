@@ -641,6 +641,16 @@ function pageInteract(action, params) {
   if (action === "click") {
     active.scrollIntoView({ block: "center", inline: "center" });
     active.focus && active.focus();
+    const richPromptEl = document.querySelector('[data-slate-editor], [contenteditable="true"][role="textbox"]');
+    const isRichPromptSubmit =
+      active.tagName === "BUTTON" &&
+      active.type === "submit" &&
+      !active.disabled &&
+      !!richPromptEl;
+    if (isRichPromptSubmit && params.preferTrusted) {
+      richPromptEl.focus && richPromptEl.focus();
+      return { ok: true, url: location.href, title: document.title, trustedKey: "Enter" };
+    }
     active.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     active.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     active.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
@@ -715,7 +725,13 @@ function pageInteract(action, params) {
       active.dispatchEvent(new Event("input", { bubbles: true }));
       active.dispatchEvent(new Event("change", { bubbles: true }));
     }
-    if (params.submit) fireKey(active, "Enter");
+    if (params.submit) {
+      const isRichPrompt = isCE && (active.hasAttribute("data-slate-editor") || !!active.closest("[data-slate-editor]") || active.getAttribute("role") === "textbox");
+      if (isRichPrompt && params.preferTrusted) {
+        return { ok: true, url: location.href, title: document.title, trustedKey: "Enter" };
+      }
+      fireKey(active, "Enter");
+    }
     return { ok: true, url: location.href };
   }
 
@@ -728,7 +744,13 @@ function pageInteract(action, params) {
   }
 
   if (action === "press") {
-    fireKey(active, String(params.key || "Enter"));
+    const key = String(params.key || "Enter");
+    const isRichPrompt = active.hasAttribute("data-slate-editor") || !!active.closest("[data-slate-editor]") || (active.isContentEditable && active.getAttribute("role") === "textbox");
+    if (params.preferTrusted && key === "Enter" && isRichPrompt) {
+      active.focus && active.focus();
+      return { ok: true, url: location.href, title: document.title, trustedKey: "Enter" };
+    }
+    fireKey(active, key);
     return { ok: true, url: location.href, title: document.title };
   }
 
@@ -1030,6 +1052,12 @@ async function handleCommand(op, params) {
   if (["click", "hover", "fill", "type", "select", "press", "scroll"].includes(op)) {
     const tab = await resolveTab(null, true);
     const res = await execInTab(tab.id, pageInteract, [op, params]);
+    if (res && res.ok && res.trustedKey) {
+      try {
+        await chrome.tabs.update(tab.id, { active: true });
+        if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+      } catch (_) {}
+    }
     if (params.settle) {
       try {
         await execInTab(tab.id, pageSettle, [{ idleMs: Number(params.idle_ms || 150), maxMs: Number(params.max_ms || 3000) }]);

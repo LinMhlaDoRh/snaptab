@@ -57,8 +57,30 @@ using System.Runtime.InteropServices;
 public class SnapTabWin32 {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr lpdwProcessId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+    public static bool ForceForeground(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return false;
+        if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
+        IntPtr fg = GetForegroundWindow();
+        if (fg == hWnd) return true;
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, IntPtr.Zero) : 0;
+        uint curTid = GetCurrentThreadId();
+        bool attached = false;
+        if (fgTid != 0 && fgTid != curTid) {
+            attached = AttachThreadInput(curTid, fgTid, true);
+        }
+        BringWindowToTop(hWnd);
+        bool ok = SetForegroundWindow(hWnd);
+        if (attached) AttachThreadInput(curTid, fgTid, false);
+        return ok;
+    }
     public static void ClickAt(int x, int y) {
         SetCursorPos(x, y);
         mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
@@ -368,8 +390,7 @@ if ($q) {{
     $procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
     foreach ($p in $procs) {{
         if ($p.Id.ToString() -eq $q -or $p.ProcessName.ToLower().Contains($q) -or $p.MainWindowTitle.ToLower().Contains($q)) {{
-            [SnapTabWin32]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
-            [SnapTabWin32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+            [SnapTabWin32]::ForceForeground($p.MainWindowHandle) | Out-Null
             Start-Sleep -Milliseconds 120
             break
         }}

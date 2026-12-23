@@ -1242,8 +1242,15 @@ def main() -> None:
         params = {"path": args.path, "full_page": args.full_page}
 
     op_to_send = "run" if args.cmd == "macro" else args.cmd
+    if use_extension_bridge and os.name == "nt" and op_to_send in ("click", "fill", "type", "press"):
+        params["preferTrusted"] = True
     if use_extension_bridge:
         res = _post(DEFAULT_BRIDGE_HTTP_PORT, op_to_send, params, browser=args.attach_browser)
+        if os.name == "nt" and isinstance(res, dict) and res.get("ok") and res.get("trustedKey"):
+            t_key = str(res.pop("trustedKey"))
+            win_title = str(res.get("title") or "").strip() or "Chrome"
+            _desktop_exec("keys", {"window": win_title, "keys": t_key})
+            res["trusted_key"] = t_key
     else:
         res = _post(port, op_to_send, params)
     if op_to_send == "text" and isinstance(res, dict) and params.get("selector"):
