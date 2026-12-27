@@ -34,7 +34,7 @@ Most browser MCP servers and computer-use vision agents burn through your contex
 | Vision / Computer-Use Screenshot Loops | ~18,000–32,000 tokens | Rarely | Yes (fragile pixels) | Automation bar |
 | Raw HTML / MCP Server (35+ Tool Schemas) | ~5,000–12,000 tokens | Rarely | Separate MCP server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab v0.3** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
+| **SnapTab v0.5** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
 
 ### See the Difference (~35 tokens instead of a 2,000-token screenshot)
 

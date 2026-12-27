@@ -56,7 +56,6 @@ SNAP_JS = r"""
 
   const nodes = Array.from(root.querySelectorAll(query));
   const items = [];
-  const seen = new Set();
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
 
@@ -266,7 +265,8 @@ GREP_JS = r"""
 """
 
 FORMS_JS = r"""
-() => {
+(opts) => {
+  const includeAll = !!(opts && opts.all);
   document.querySelectorAll('[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
 
   const query = [
@@ -280,13 +280,29 @@ FORMS_JS = r"""
     '[role="switch"]'
   ].join(',');
 
+  let root = document;
+  let scopedModal = false;
+  if (!includeAll) {
+    const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      const st = window.getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      if (st.display !== 'none' && st.visibility !== 'hidden' && r.width >= 100 && r.height >= 60 && m.querySelector(query)) {
+        root = m;
+        scopedModal = true;
+        break;
+      }
+    }
+  }
+
   const clean = (s, maxLen = 60) => {
     if (!s) return '';
     const t = String(s).replace(/\s+/g, ' ').trim();
     return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
   };
 
-  const nodes = Array.from(document.querySelectorAll(query));
+  const nodes = Array.from(root.querySelectorAll(query));
   const fields = [];
   let ref = 0;
 

@@ -25,6 +25,7 @@ jobs:
           test -f src/snaptab/extension/manifest.json
           test -f src/snaptab/extension/background.js
           test -f src/snaptab/skill/SKILL.md
+          node --check src/snaptab/extension/background.js
       - name: Run unit tests
         run: uv run --no-sync pytest -v
       - name: Smoke test CLI

@@ -22,10 +22,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-from snaptab.config import DEFAULT_DESKTOP_PORT, STATE_DIR
-from snaptab.dom import compute_snap_diff
+from snaptab.config import DEFAULT_DESKTOP_PORT, STATE_DIR, validate_local_request
+from snaptab.dom import collapse_repeated_items, compute_snap_diff
 
 DESKTOP_REFS_PATH = STATE_DIR / "desktop_refs.json"
+DESKTOP_SNAPS_PATH = STATE_DIR / "desktop_snaps.json"
 
 COMMON_CLI_TOOLS = [
     ("git", "Version control"),
@@ -358,6 +359,28 @@ def _load_refs() -> dict[str, Any]:
         return {}
 
 
+def _save_snaps(snaps: dict[str, dict[str, Any]]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # Keep only the 20 most recent windows to avoid unbounded growth
+        if len(snaps) > 20:
+            keys = list(snaps.keys())[-20:]
+            snaps = {k: snaps[k] for k in keys}
+        DESKTOP_SNAPS_PATH.write_text(json.dumps(snaps, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_snaps() -> dict[str, dict[str, Any]]:
+    if not DESKTOP_SNAPS_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(DESKTOP_SNAPS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def _to_sendkeys(keys: str) -> str:
     """Convert human-readable shortcuts like 'Ctrl+S', 'Alt+F4', 'Enter' to SendKeys syntax."""
     mapping = {
@@ -404,7 +427,7 @@ class DesktopController:
     """Stateful Windows UIA desktop controller with `[ref]` caching and `--diff`."""
 
     def __init__(self) -> None:
-        self._last_snaps: dict[str, dict[str, Any]] = {}
+        self._last_snaps: dict[str, dict[str, Any]] = _load_snaps()
         self._refs: dict[str, Any] = _load_refs()
 
     def execute(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -617,13 +640,13 @@ $total = 0
 $ref = 0
 $count = $all.Count
 for ($i = 0; $i -lt $count; $i++) {{
-    if ($items.Count -ge $limit) {{ break }}
     $el = $all.Item($i)
     try {{
         if ($el.Current.IsOffscreen) {{ continue }}
         $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
         if ($wantedTypes -notcontains $ct) {{ continue }}
         $total++
+        if ($items.Count -ge $limit) {{ continue }}
         $tag = $shortMap[$ct]
         if ($only -eq "buttons" -and $tag -notin @("btn","menu","tab")) {{ continue }}
         if ($only -eq "inputs" -and $tag -notin @("edit","sel","chk","radio","doc")) {{ continue }}
@@ -677,9 +700,14 @@ for ($i = 0; $i -lt $count; $i++) {{
         if not res.get("ok"):
             return res
 
+        if not params.get("all") and isinstance(res.get("items"), list):
+            res["items"] = collapse_repeated_items(res["items"])
+            res["shown"] = len(res["items"])
+
         win_key = f"{res.get('proc', '')}:{res.get('pid', '')}"
         prev = self._last_snaps.get(win_key)
         self._last_snaps[win_key] = res
+        _save_snaps(self._last_snaps)
         self._refs = {
             "pid": res.get("pid"),
             "proc": res.get("proc"),
@@ -842,6 +870,15 @@ def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
 
         def do_POST(self) -> None:  # noqa: N802
             nonlocal should_stop
+            ok_auth, status_code, err_msg = validate_local_request(dict(self.headers.items()))
+            if not ok_auth:
+                out = json.dumps({"ok": False, "error": err_msg}).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
             try:

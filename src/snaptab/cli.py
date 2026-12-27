@@ -24,6 +24,7 @@ from snaptab.config import (
     DEFAULT_PROFILE,
     EXTENSION_DIR,
     discover_cdp_url,
+    get_auth_token,
 )
 from snaptab.reach import (
     REACH_CHANNELS,
@@ -48,7 +49,10 @@ def _post(
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "X-SnapTab-Token": get_auth_token(),
+        },
         method="POST",
     )
     try:
@@ -632,6 +636,7 @@ def build_parser() -> argparse.ArgumentParser:
     asp.add_argument("--limit", type=int, default=50)
     asp.add_argument("--only", default=None, choices=["buttons", "inputs", "menus"])
     asp.add_argument("--match", default=None)
+    asp.add_argument("--all", action="store_true", help="Disable repeated-item collapsing")
     asp.add_argument("--diff", action="store_true", help="Return only changed controls since last snap")
     asp = app_sub.add_parser("click", help="Invoke/click a desktop control by @ref or name (no mouse needed for UIA controls)")
     asp.add_argument("target")
@@ -888,7 +893,7 @@ def main() -> None:
         if op_name == "installed":
             d_params = {"match": args.match, "limit": args.limit}
         elif op_name == "snap":
-            d_params = {"window": args.window, "limit": args.limit, "only": args.only, "match": args.match, "diff": args.diff}
+            d_params = {"window": args.window, "limit": args.limit, "only": args.only, "match": args.match, "all": args.all, "diff": args.diff}
         elif op_name == "click":
             d_params = {"target": args.target, "window": args.window, "diff": args.diff, "snap": args.snap}
         elif op_name == "fill":
@@ -1021,7 +1026,7 @@ def main() -> None:
                         break
 
     if args.cmd == "read":
-        from snaptab.web import format_native_read, grep_lines, read_url_native, truncate_text
+        from snaptab.web import format_native_read, grep_lines, is_antibot_text, read_url_native, truncate_text
 
         if not args.browser and not is_attach:
             if not args.full and not args.grep and not args.subtitles:
@@ -1060,8 +1065,8 @@ def main() -> None:
                         )
                         print(f"{hdr}\n---\n{cached['text']}")
                 sys.exit(0)
-            if native_res.get("blocked"):
-                # Respect anti-bot / human-verification gates: stop cleanly, never bypass.
+            if native_res.get("blocked") or args.subtitles:
+                # Respect anti-bot gates and fail loudly when explicit --subtitles cannot be fulfilled.
                 if args.as_json:
                     print(json.dumps(native_res, ensure_ascii=False))
                 else:
@@ -1091,6 +1096,13 @@ def main() -> None:
                 g_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "grep", {"pattern": args.grep, "context": args.context}, browser=args.attach_browser)
                 sys.exit(_print_result("grep", g_res, args.as_json))
             text_res = _post(DEFAULT_BRIDGE_HTTP_PORT, "text", {"max_chars": args.max_chars}, browser=args.attach_browser)
+            if text_res.get("ok") and is_antibot_text(f"{text_res.get('title', '')}\n{text_res.get('text', '')}"):
+                blocked_res = {
+                    "ok": False,
+                    "blocked": True,
+                    "error": "Site returned a human-verification / anti-bot challenge in browser tab. Complete it manually first.",
+                }
+                sys.exit(_print_result("text", blocked_res, args.as_json))
             sys.exit(_print_result("text", text_res, args.as_json))
 
         _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=_resolve_cdp())
@@ -1101,6 +1113,13 @@ def main() -> None:
             g_res = _post(port, "grep", {"pattern": args.grep, "context": args.context})
             sys.exit(_print_result("grep", g_res, args.as_json))
         text_res = _post(port, "text", {"max_chars": args.max_chars})
+        if text_res.get("ok") and is_antibot_text(f"{text_res.get('title', '')}\n{text_res.get('text', '')}"):
+            blocked_res = {
+                "ok": False,
+                "blocked": True,
+                "error": "Site returned a human-verification / anti-bot challenge in standalone browser. Complete verification in a visible browser tab instead.",
+            }
+            sys.exit(_print_result("text", blocked_res, args.as_json))
         sys.exit(_print_result("text", text_res, args.as_json))
 
     # Handle mixed browser + desktop (`app.*`) steps in `run` and `macro run`

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -14,7 +15,7 @@ from typing import Any
 
 from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_playwright
 
-from snaptab.config import STATE_DIR
+from snaptab.config import STATE_DIR, validate_local_request
 from snaptab.dom import (
     FORMS_JS,
     GREP_JS,
@@ -175,6 +176,7 @@ class BrowserController:
                     "limit": int(params.get("limit", 50)),
                     "diff": bool(params.get("diff")),
                     "hrefs": bool(params.get("hrefs", False)),
+                    "all": bool(params.get("all", False)),
                     "match": params.get("match"),
                     "only": params.get("only"),
                 },
@@ -216,6 +218,7 @@ class BrowserController:
                     {
                         "limit": int(params.get("limit", 50)),
                         "viewport_only": bool(params.get("viewport_only", False)),
+                        "all": bool(params.get("all", False)),
                         "hrefs": bool(params.get("hrefs", False)),
                         "match": params.get("match"),
                         "only": params.get("only"),
@@ -433,6 +436,12 @@ class BrowserController:
                         {"ok": True, "reused": True, "index": i, "title": p.title(), "url": p.url},
                         params,
                     )
+            looks_like_url = bool(
+                re.match(r"^(https?://|file://)", raw_target, re.I)
+                or (re.match(r"^[\w-]+(\.[\w-]+)+([/:?#].*)?$", raw_target) and " " not in raw_target)
+            )
+            if not looks_like_url:
+                return {"ok": False, "error": f"No open tab matching '{raw_target}' and it is not a URL."}
             return self.execute("open", {**params, "url": raw_target})
 
         if op == "tabs":
@@ -538,6 +547,10 @@ def run_daemon(
 
         def do_POST(self) -> None:  # noqa: N802
             nonlocal should_stop, last_activity
+            ok_auth, status_code, err_msg = validate_local_request(dict(self.headers.items()))
+            if not ok_auth:
+                self._send(status_code, {"ok": False, "error": err_msg})
+                return
             last_activity = time.monotonic()
             try:
                 length = int(self.headers.get("Content-Length", "0"))

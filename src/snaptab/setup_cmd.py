@@ -98,6 +98,5 @@ def run_setup(ensure_bridge_fn: Any = None, open_folder: bool = False) -> dict[s
         "extension_check": ext_check,
         "opened_folder": opened,
         "skills": installed_skills,
-        "rules": [],
         "bridge": bridge_info or {"ok": False},
     }

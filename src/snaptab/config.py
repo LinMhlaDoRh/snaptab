@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import urllib.request
 from pathlib import Path
 
@@ -14,10 +15,42 @@ DEFAULT_DESKTOP_PORT = int(os.environ.get("SNAPTAB_DESKTOP_PORT", "19227"))
 DEFAULT_PROFILE = os.environ.get("SNAPTAB_PROFILE", "default")
 
 STATE_DIR = Path.home() / ".snaptab"
+AUTH_TOKEN_PATH = STATE_DIR / "auth.token"
 BUNDLED_EXTENSION_DIR = Path(__file__).resolve().parent / "extension"
 BUNDLED_SKILL_DIR = Path(__file__).resolve().parent / "skill"
 USER_EXTENSION_DIR = STATE_DIR / "extension"
 EXTENSION_DIR = USER_EXTENSION_DIR if (USER_EXTENSION_DIR / "manifest.json").is_file() else BUNDLED_EXTENSION_DIR
+
+
+def get_auth_token() -> str:
+    """Return (or lazily generate) the per-user local HTTP daemon auth token."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if AUTH_TOKEN_PATH.is_file():
+        tok = AUTH_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    tok = secrets.token_hex(24)
+    AUTH_TOKEN_PATH.write_text(tok, encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(AUTH_TOKEN_PATH, 0o600)
+        except OSError:
+            pass
+    return tok
+
+
+def validate_local_request(headers: dict[str, str]) -> tuple[bool, int, str]:
+    """Reject cross-origin / unauthenticated local HTTP requests (blocks localhost CSRF)."""
+    lower = {k.strip().lower(): v.strip() for k, v in headers.items()}
+    if "origin" in lower:
+        return False, 403, "Forbidden: cross-origin requests are not allowed"
+    ct = lower.get("content-type", "").lower()
+    if not ct.startswith("application/json"):
+        return False, 415, "Unsupported Media Type: Content-Type must be application/json"
+    token = lower.get("x-snaptab-token", "")
+    if not token or not secrets.compare_digest(token, get_auth_token()):
+        return False, 403, "Forbidden: invalid or missing X-SnapTab-Token"
+    return True, 200, ""
 
 
 def _cdp_alive(http_url: str) -> bool:

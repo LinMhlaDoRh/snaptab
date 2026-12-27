@@ -16,7 +16,7 @@ from typing import Any
 
 from websockets.asyncio.server import ServerConnection, serve
 
-from snaptab.config import DEFAULT_BRIDGE_HTTP_PORT, DEFAULT_BRIDGE_WS_PORT
+from snaptab.config import DEFAULT_BRIDGE_HTTP_PORT, DEFAULT_BRIDGE_WS_PORT, validate_local_request
 from snaptab.dom import collapse_repeated_items, compute_snap_diff
 
 
@@ -28,6 +28,11 @@ class ExtensionBridge:
         self.stop_event = asyncio.Event()
 
     async def ws_handler(self, ws: ServerConnection) -> None:
+        req = getattr(ws, "request", None)
+        origin = (req.headers.get("Origin", "") if req and getattr(req, "headers", None) else "").strip().lower()
+        if origin.startswith(("http://", "https://")):
+            await ws.close(1008, "Forbidden web origin")
+            return
         browser_name = "chrome"
         try:
             async for raw in ws:
@@ -150,6 +155,7 @@ class ExtensionBridge:
                         "limit": int(params.get("limit", 50)),
                         "diff": want_diff,
                         "hrefs": bool(params.get("hrefs", False)),
+                        "all": bool(params.get("all", False)),
                         "match": params.get("match"),
                         "only": params.get("only"),
                     },
@@ -171,12 +177,31 @@ class ExtensionBridge:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
             headers_text = head.decode("utf-8", errors="replace")
+            req_headers: dict[str, str] = {}
             content_length = 0
             for line in headers_text.splitlines()[1:]:
                 if ":" in line:
                     k, v = line.split(":", 1)
+                    req_headers[k.strip()] = v.strip()
                     if k.strip().lower() == "content-length":
                         content_length = int(v.strip())
+            ok_auth, status_code, err_msg = validate_local_request(req_headers)
+            if not ok_auth:
+                if 0 < content_length <= 65536:
+                    try:
+                        await asyncio.wait_for(reader.readexactly(content_length), timeout=2.0)
+                    except Exception:
+                        pass
+                out = json.dumps({"ok": False, "error": err_msg}).encode("utf-8")
+                reason = "Forbidden" if status_code == 403 else "Unsupported Media Type"
+                writer.write(
+                    f"HTTP/1.1 {status_code} {reason}\r\n".encode("ascii")
+                    + b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + out
+                )
+                await writer.drain()
+                return
             body = await asyncio.wait_for(reader.readexactly(content_length), timeout=10.0) if content_length else b"{}"
             payload = json.loads(body.decode("utf-8") or "{}")
             op = payload.get("op", "")

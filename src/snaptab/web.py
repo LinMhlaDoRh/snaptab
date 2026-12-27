@@ -24,7 +24,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "snaptab/0.3 (+https://github.com/LinMhlaDoRh/snaptab)"
+USER_AGENT = "snaptab/0.5 (+https://github.com/LinMhlaDoRh/snaptab)"
 
 NATIVE_CHANNELS = {
     "web",
@@ -292,6 +292,12 @@ def read_github(url: str) -> dict[str, Any]:
 
 def read_youtube(url: str, subtitles: bool = False) -> dict[str, Any]:
     ytdlp = shutil.which("yt-dlp")
+    if subtitles and not ytdlp:
+        return {
+            "ok": False,
+            "source": "youtube",
+            "error": "YouTube --subtitles requires `yt-dlp` on PATH (not installed). Install yt-dlp or omit --subtitles for metadata only.",
+        }
     if ytdlp:
         try:
             proc = subprocess.run(
@@ -324,9 +330,14 @@ def read_youtube(url: str, subtitles: bool = False) -> dict[str, Any]:
                             cwd=tmp,
                         )
                         vtts = sorted(Path(tmp).glob("*.vtt"))
-                        if vtts:
-                            sub_text = _vtt_to_text(vtts[0].read_text(encoding="utf-8", errors="replace"))
-                            parts.extend(["", "--- Transcript ---", sub_text])
+                        if not vtts:
+                            return {
+                                "ok": False,
+                                "source": "youtube-ytdlp",
+                                "error": "No English subtitle tracks found for this YouTube video.",
+                            }
+                        sub_text = _vtt_to_text(vtts[0].read_text(encoding="utf-8", errors="replace"))
+                        parts.extend(["", "--- Transcript ---", sub_text])
                 return {
                     "ok": True,
                     "source": "youtube-ytdlp",
@@ -334,8 +345,12 @@ def read_youtube(url: str, subtitles: bool = False) -> dict[str, Any]:
                     "url": info.get("webpage_url") or url,
                     "text": "\n".join(parts).strip(),
                 }
-        except Exception:
-            pass
+            if subtitles:
+                err_msg = (proc.stderr or "").strip() or f"yt-dlp exited with code {proc.returncode}"
+                return {"ok": False, "source": "youtube-ytdlp", "error": err_msg}
+        except Exception as exc:
+            if subtitles:
+                return {"ok": False, "source": "youtube-ytdlp", "error": str(exc)}
 
     # Zero-dependency oEmbed fallback
     try:
@@ -560,7 +575,7 @@ def read_generic_web(url: str) -> dict[str, Any]:
         if "text/plain" in ct.lower() or "application/json" in ct.lower():
             return {"ok": True, "source": "http-native", "title": url, "url": url, "text": body.strip()}
         title, text = html_to_clean_text(body)
-        if len(text) >= 180:
+        if text:
             return {"ok": True, "source": "http-native", "title": title or url, "url": url, "text": text}
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -638,6 +653,8 @@ def _search_exa_free(query: str, limit: int = 5, timeout: float = 15.0) -> list[
                     continue
         if not parsed or "result" not in parsed:
             return None
+        if parsed["result"].get("isError"):
+            return None
         content = parsed["result"].get("content") or []
         text_blob = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
         if not text_blob.strip():
@@ -654,7 +671,7 @@ def _search_exa_free(query: str, limit: int = 5, timeout: float = 15.0) -> list[
                     "url": (u_m.group(1) if u_m else "").strip(),
                     "snippet": re.sub(r"\s+", " ", (txt_m.group(1) if txt_m else "")).strip()[:220],
                 })
-        return items or [{"title": query, "url": "", "snippet": text_blob.strip()[:600]}]
+        return items if items else None
     except Exception:
         return None
 
@@ -662,6 +679,8 @@ def _search_exa_free(query: str, limit: int = 5, timeout: float = 15.0) -> list[
 def _search_ddg_html(query: str, limit: int = 5, timeout: float = 12.0) -> list[dict[str, str]]:
     url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
     _, _, body = _http_get(url, headers={"Accept": "text/html"}, timeout=timeout)
+    if is_antibot_text(body) or "anomaly-modal" in body.lower():
+        raise RuntimeError("DuckDuckGo returned an anti-bot / human-verification challenge.")
     items: list[dict[str, str]] = []
     for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.S):
         href = html.unescape(m.group(1))
@@ -779,6 +798,13 @@ def search_native(channel: str, query: str, limit: int = 5) -> dict[str, Any]:
         if exa_items is not None:
             return {"ok": True, "source": "exa-free", "channel": ch, "items": exa_items}
         ddg_items = _search_ddg_html(effective_query, limit=limit)
+        if not ddg_items:
+            return {
+                "ok": False,
+                "source": "ddg-html",
+                "channel": ch,
+                "error": "No results returned by DuckDuckGo HTML (endpoint may be rate-limiting or blocking automated requests).",
+            }
         return {"ok": True, "source": "ddg-html", "channel": ch, "items": ddg_items}
     except Exception as exc:
         return {"ok": False, "source": f"{ch}-native", "channel": ch, "error": str(exc)}
