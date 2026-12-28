@@ -826,24 +826,43 @@ if (-not $targetWin) {{
 }}
 
 $hit = $null
-$all = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-for ($i = 0; $i -lt $all.Count; $i++) {{
-    $el = $all.Item($i)
-    try {{
-        if ($wantAid -and $el.Current.AutomationId -eq $wantAid) {{
-            if (-not $wantCt -or ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '') -eq $wantCt) {{
-                $hit = $el; break
-            }}
-        }}
-        if ($wantName) {{
-            $nm = ($el.Current.Name -replace '\s+', ' ').Trim()
-            if ($nm -eq $wantName -or ($nm.ToLower().Contains($wantName.ToLower()) -and -not $wantAid)) {{
-                if (-not $wantCt -or ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '') -eq $wantCt) {{
+$cr = New-Object System.Windows.Automation.CacheRequest
+$cr.TreeScope = [System.Windows.Automation.TreeScope]::Element
+$cr.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
+$cr.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$visCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
+$scope = $cr.Activate()
+try {{
+    if ($wantAid) {{
+        $aidCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $wantAid)
+        $aidAll = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.AndCondition($aidCond, $visCond)))
+        for ($i = 0; $i -lt $aidAll.Count; $i++) {{
+            $el = $aidAll.Item($i)
+            try {{
+                if (-not $wantCt -or ($el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '') -eq $wantCt) {{
                     $hit = $el; break
                 }}
-            }}
+            }} catch {{ continue }}
         }}
-    }} catch {{ continue }}
+    }}
+    if (-not $hit -and $wantName) {{
+        $all = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $visCond)
+        for ($i = 0; $i -lt $all.Count; $i++) {{
+            $el = $all.Item($i)
+            try {{
+                $nm = ($el.Cached.Name -replace '\s+', ' ').Trim()
+                if ($nm -eq $wantName -or ($nm.ToLower().Contains($wantName.ToLower()) -and -not $wantAid)) {{
+                    if (-not $wantCt -or ($el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '') -eq $wantCt) {{
+                        $hit = $el; break
+                    }}
+                }}
+            }} catch {{ continue }}
+        }}
+    }}
+}} finally {{
+    $scope.Dispose()
 }}
 
 if ($action -eq "click") {{

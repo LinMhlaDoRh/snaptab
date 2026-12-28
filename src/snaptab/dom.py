@@ -556,7 +556,7 @@ SETTLE_JS = r"""
 """
 
 DISMISS_COOKIES_JS = r"""
-(opts) => {
+async (opts) => {
   const cachedSelectors = Array.isArray(opts && opts.cachedSelectors) ? opts.cachedSelectors : [];
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
@@ -564,6 +564,13 @@ DISMISS_COOKIES_JS = r"""
     if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
     const r = el.getBoundingClientRect();
     return r.width >= 4 && r.height >= 4;
+  };
+  const waitDismissed = async (el) => {
+    for (let i = 0; i < 6; i++) {
+      if (!isVisible(el)) return true;
+      await new Promise((r) => setTimeout(r, 35));
+    }
+    return !isVisible(el);
   };
   const durableSel = (el) => {
     const tid = el.getAttribute('data-testid') || el.getAttribute('data-test') || '';
@@ -575,7 +582,7 @@ DISMISS_COOKIES_JS = r"""
     return txt ? `text=${txt.slice(0, 50)}` : '';
   };
 
-  // 1. Try cached per-domain selector first
+  // 1. Try cached per-domain selector first (strictly verify dismissal)
   for (const sel of cachedSelectors) {
     let el = null;
     try {
@@ -590,7 +597,8 @@ DISMISS_COOKIES_JS = r"""
     } catch (_) { el = null; }
     if (el && isVisible(el)) {
       el.click();
-      return { ok: true, dismissed: true, from_cache: true, selector: sel, url: location.href };
+      const dismissed = await waitDismissed(el);
+      return { ok: true, dismissed, clicked: true, from_cache: true, selector: sel, url: location.href };
     }
   }
 
@@ -632,10 +640,10 @@ DISMISS_COOKIES_JS = r"""
   const sel = durableSel(bestBtn);
   const label = (bestBtn.innerText || bestBtn.textContent || bestBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
   bestBtn.click();
-  const stillVisible = isVisible(bestBtn);
+  const dismissed = await waitDismissed(bestBtn);
   return {
     ok: true,
-    dismissed: !stillVisible,
+    dismissed,
     clicked: true,
     label,
     selector: sel,

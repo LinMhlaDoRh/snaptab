@@ -90,18 +90,22 @@ def test_bridge_live_http_csrf_rejection_and_ws_roundtrip() -> None:
                 assert st2 == 403
                 assert body2["ok"] is False
 
-                # 3. Web-origin WebSocket connection must be rejected (CSWSH protection)
-                with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_info:
+                # 3. Web-origin and sandboxed-iframe (Origin: null) WebSocket connections must be rejected (CSWSH protection)
+                for bad_origin in ("https://evil.example", "null", "file://"):
+                    with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_info:
+                        async with websockets.connect(
+                            f"ws://127.0.0.1:{ws_port}",
+                            additional_headers={"Origin": bad_origin},
+                        ) as bad_ws:
+                            await asyncio.wait_for(bad_ws.recv(), timeout=3)
+                    assert exc_info.value.rcvd is not None and exc_info.value.rcvd.code == 1008
+
+                # 4. Authenticated HTTP + real WS extension client round-trip (with chrome-extension:// Origin)
+                async def _ext_client() -> None:
                     async with websockets.connect(
                         f"ws://127.0.0.1:{ws_port}",
-                        additional_headers={"Origin": "https://evil.example"},
-                    ) as bad_ws:
-                        await asyncio.wait_for(bad_ws.recv(), timeout=3)
-                assert exc_info.value.rcvd is not None and exc_info.value.rcvd.code == 1008
-
-                # 4. Authenticated HTTP + real WS extension client round-trip
-                async def _ext_client() -> None:
-                    async with websockets.connect(f"ws://127.0.0.1:{ws_port}") as ws:
+                        additional_headers={"Origin": "chrome-extension://snaptabtest"},
+                    ) as ws:
                         await ws.send(json.dumps({"type": "hello", "browser": "chrome"}))
                         raw = await asyncio.wait_for(ws.recv(), timeout=5)
                         msg = json.loads(raw)
@@ -197,9 +201,14 @@ def test_playwright_daemon_live_e2e_modal_forms_password_and_go() -> None:
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
 
+    import shutil
+    from snaptab.config import STATE_DIR
+
+    profile_name = f"pytest-{dport}"
+
     def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-m", "snaptab.cli", "--port", dport, *args],
+            [sys.executable, "-m", "snaptab.cli", "--port", dport, "--profile", profile_name, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -209,7 +218,7 @@ def test_playwright_daemon_live_e2e_modal_forms_password_and_go() -> None:
 
     try:
         r_open = run_cli("open", f"http://127.0.0.1:{http_port}/")
-        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr:
+        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr and "chrome:" not in r_open.stderr:
             pytest.skip("Playwright browser binary not installed in this environment")
         assert r_open.returncode == 0, r_open.stderr
 
@@ -234,6 +243,7 @@ def test_playwright_daemon_live_e2e_modal_forms_password_and_go() -> None:
     finally:
         run_cli("stop")
         srv.shutdown()
+        shutil.rmtree(STATE_DIR / "profiles" / profile_name, ignore_errors=True)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows UIA desktop tests require Windows")
@@ -320,7 +330,13 @@ def test_tier0_ssr_hydration_jsonld_etag_304_and_idpi() -> None:
 
 
 def test_playwright_live_all_6_blueprint_features() -> None:
-    """Real Playwright E2E verifying Shadow DOM, Flutter a11y, WebMCP, 3-level snap, TOON folding, RingBuffer --since, SimHash loop, and assert."""
+    """Real Playwright E2E verifying Shadow DOM + iframe click, Flutter a11y, WebMCP, 3-level snap, TOON folding, RingBuffer --since, SimHash loop, and assert."""
+    import shutil
+    from snaptab.config import STATE_DIR
+
+    iframe_html = b"""<!doctype html>
+    <html><body><button id="if-btn" type="button" onclick="window.__iframeClicked=true">Iframe Click Me</button></body></html>"""
+
     html = b"""<!doctype html>
     <html><head><title>Blueprint Live Lab</title></head>
     <body>
@@ -335,12 +351,13 @@ def test_playwright_live_all_6_blueprint_features() -> None:
           <li><a href="/p4">Widget Four</a><span> $40</span></li>
         </ul>
         <div id="shadow-host"></div>
+        <iframe id="same-origin-frame" src="/frame" width="220" height="80"></iframe>
         <flt-semantics-placeholder aria-label="Enable accessibility" onclick="window.__flutterClicked=true" style="display:inline-block;width:20px;height:20px"></flt-semantics-placeholder>
         <div style="margin-top:1600px"><button id="below-btn" type="button">Below Fold Action</button></div>
       </main>
       <script>
         const sh = document.getElementById('shadow-host').attachShadow({mode: 'open'});
-        sh.innerHTML = '<button id="sh-btn" type="button">Shadow Click Me</button>';
+        sh.innerHTML = '<button id="sh-btn" type="button" onclick="window.__shadowClicked=true">Shadow Click Me</button>';
         navigator.modelContext = { getTools: () => [{ name: 'checkout' }] };
       </script>
     </body></html>"""
@@ -350,21 +367,23 @@ def test_playwright_live_all_6_blueprint_features() -> None:
             pass
 
         def do_GET(self):
+            body = iframe_html if self.path == "/frame" else html
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(html)
+            self.wfile.write(body)
 
     srv = socketserver.TCPServer(("127.0.0.1", 0), LabHandler)
     http_port = srv.server_address[1]
     dport = str(_free_port())
+    profile_name = f"pytest-{dport}"
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
 
     def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-m", "snaptab.cli", "--port", dport, *args],
+            [sys.executable, "-m", "snaptab.cli", "--port", dport, "--profile", profile_name, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -373,8 +392,8 @@ def test_playwright_live_all_6_blueprint_features() -> None:
         )
 
     try:
-        r_open = run_cli("open", f"http://127.0.0.1:{http_port}/lab")
-        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr:
+        r_open = run_cli("open", f"http://127.0.0.1:{http_port}/lab", "--wait-until", "load")
+        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr and "chrome:" not in r_open.stderr:
             pytest.skip("Playwright browser binary not installed in this environment")
         assert r_open.returncode == 0, r_open.stderr
 
@@ -388,7 +407,7 @@ def test_playwright_live_all_6_blueprint_features() -> None:
         assert min_data.get("webmcp") is True
         assert "checkout" in min_data.get("webmcp_tools", [])
 
-        # 2. Summary snap with viewport-only: Shadow DOM pierced, semantic data-testid fallback, TOON card folding, overflow counter, seq #
+        # 2. Summary snap with viewport-only: Shadow DOM + iframe pierced, semantic data-testid fallback, TOON card folding, overflow counter, seq #
         r_sum = run_cli("--json", "snap", "--viewport-only")
         assert r_sum.returncode == 0
         sum_data = json.loads(r_sum.stdout)
@@ -396,10 +415,19 @@ def test_playwright_live_all_6_blueprint_features() -> None:
         assert seq1 >= 2
         labels = [it.get("label", "") for it in sum_data["items"]]
         assert "Shadow Click Me" in labels
+        assert "Iframe Click Me" in labels
         assert "save-record-btn" in labels
         assert sum_data.get("below_viewport", 0) >= 1
         assert len(sum_data.get("toon_blocks") or []) >= 1
         assert "Widget One" in sum_data["toon_blocks"][0]
+
+        # 2b. Verify clicking both open Shadow DOM @ref and same-origin iframe @ref actually fires handlers
+        sh_ref = next(it["ref"] for it in sum_data["items"] if it.get("label") == "Shadow Click Me")
+        if_ref = next(it["ref"] for it in sum_data["items"] if it.get("label") == "Iframe Click Me")
+        assert run_cli("click", str(sh_ref)).returncode == 0
+        assert run_cli("click", str(if_ref)).returncode == 0
+        assert run_cli("eval", "!!window.__shadowClicked").stdout.strip().lower() == "true"
+        assert run_cli("eval", "!!document.getElementById('same-origin-frame').contentWindow.__iframeClicked").stdout.strip().lower() == "true"
 
         # 3. Quake-III Ring-Buffer lossless delta via --since <seq1>
         r_since = run_cli("--json", "snap", "--viewport-only", "--since", str(seq1))
@@ -425,6 +453,7 @@ def test_playwright_live_all_6_blueprint_features() -> None:
     finally:
         run_cli("stop")
         srv.shutdown()
+        shutil.rmtree(STATE_DIR / "profiles" / profile_name, ignore_errors=True)
 
 
 def test_action_cache_url_normalization_and_password_safety(tmp_path: Path, monkeypatch) -> None:
@@ -432,6 +461,12 @@ def test_action_cache_url_normalization_and_password_safety(tmp_path: Path, monk
 
     monkeypatch.setattr(action_cache, "ACTION_CACHE_PATH", tmp_path / "action_cache.json")
     assert action_cache.normalize_url_pattern("https://github.com/org/repo/issues/12345?tab=1") == "github.com/org/repo/issues/{id}"
+    assert action_cache.normalize_url_pattern("http://127.0.0.1:8001/order/42") == "127.0.0.1:8001/order/{id}"
+
+    # Different ports on the same host must NEVER collide
+    action_cache.record_action("http://127.0.0.1:8001/app", "submit", "click", ["#btn-8001"])
+    assert action_cache.lookup_action("http://127.0.0.1:8002/other", "submit") is None
+    assert action_cache.lookup_action("http://127.0.0.1:8001/other", "submit") is not None
 
     # Password value must never be stored in action_cache.json
     entry = action_cache.record_action(
@@ -449,6 +484,9 @@ def test_action_cache_url_normalization_and_password_safety(tmp_path: Path, monk
 
 def test_playwright_live_action_cache_replay_and_self_heal() -> None:
     """Real Playwright E2E: record via --cache-as, 0-token replay hit, mutate DOM to break selector, auto self-heal, then warm hit on healed selector."""
+    import shutil
+    from snaptab.config import STATE_DIR
+
     html_v1 = b"""<!doctype html>
     <html><head><title>Action Cache Live</title></head>
     <body>
@@ -487,6 +525,7 @@ def test_playwright_live_action_cache_replay_and_self_heal() -> None:
     srv = socketserver.TCPServer(("127.0.0.1", 0), CacheHandler)
     http_port = srv.server_address[1]
     dport = str(_free_port())
+    profile_name = f"pytest-{dport}"
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
 
@@ -495,7 +534,7 @@ def test_playwright_live_action_cache_replay_and_self_heal() -> None:
 
     def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-m", "snaptab.cli", "--port", dport, *args],
+            [sys.executable, "-m", "snaptab.cli", "--port", dport, "--profile", profile_name, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -505,7 +544,7 @@ def test_playwright_live_action_cache_replay_and_self_heal() -> None:
 
     try:
         r_open = run_cli("open", f"http://127.0.0.1:{http_port}/order/101")
-        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr:
+        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr and "chrome:" not in r_open.stderr:
             pytest.skip("Playwright browser binary not installed in this environment")
         assert r_open.returncode == 0, r_open.stderr
 
@@ -565,11 +604,16 @@ def test_playwright_live_action_cache_replay_and_self_heal() -> None:
         run_cli("cache", "clear", "--intent", intent_fill)
         run_cli("stop")
         srv.shutdown()
+        shutil.rmtree(STATE_DIR / "profiles" / profile_name, ignore_errors=True)
 
 
 def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
-    """Real Playwright E2E: cookie banner hijacks snap -> dismiss-cookies removes it & caches per domain -> repeat hits cache."""
-    html = b"""<!doctype html>
+    """Real Playwright E2E: async cookie banner -> dismiss-cookies removes & caches -> stubborn banner reports dismissed=False."""
+    import shutil
+    from snaptab.cli import _post
+    from snaptab.config import STATE_DIR
+
+    html_async = b"""<!doctype html>
     <html><head><title>Cookie Banner Lab</title></head>
     <body>
       <main>
@@ -580,8 +624,17 @@ def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
         <button id="ck-prefs" type="button">Manage Preferences</button>
         <button id="ck-vendors" type="button">View 120 Vendors</button>
         <button id="ck-policy" type="button">Cookie Policy</button>
-        <button id="ck-reject" data-testid="reject-cookies-btn" type="button" onclick="document.getElementById('cookie-consent-banner').remove()">Reject All</button>
+        <button id="ck-reject" data-testid="reject-cookies-btn" type="button" onclick="setTimeout(()=>document.getElementById('cookie-consent-banner').remove(), 45)">Reject All</button>
         <button id="ck-accept" type="button" onclick="document.getElementById('cookie-consent-banner').remove()">Accept All</button>
+      </div>
+    </body></html>"""
+
+    html_stubborn = b"""<!doctype html>
+    <html><head><title>Stubborn Cookie Lab</title></head>
+    <body>
+      <div id="cookie-consent-banner" role="dialog" style="width:420px;height:180px;display:block">
+        <p>We use cookies.</p>
+        <button id="ck-reject" data-testid="reject-cookies-btn" type="button" onclick="window.__noop=1">Reject All</button>
       </div>
     </body></html>"""
 
@@ -590,21 +643,23 @@ def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
             pass
 
         def do_GET(self):
+            body = html_stubborn if self.path == "/stubborn" else html_async
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(html)
+            self.wfile.write(body)
 
     srv = socketserver.TCPServer(("127.0.0.1", 0), CookieHandler)
     http_port = srv.server_address[1]
     dport = str(_free_port())
+    profile_name = f"pytest-{dport}"
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
 
     def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, "-m", "snaptab.cli", "--port", dport, *args],
+            [sys.executable, "-m", "snaptab.cli", "--port", dport, "--profile", profile_name, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -614,7 +669,7 @@ def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
 
     try:
         r_open = run_cli("open", f"http://127.0.0.1:{http_port}/")
-        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr:
+        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr and "chrome:" not in r_open.stderr:
             pytest.skip("Playwright browser binary not installed in this environment")
         assert r_open.returncode == 0
 
@@ -624,7 +679,7 @@ def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
         assert "Reject All" in r_before.stdout
         assert "Open Dashboard" not in r_before.stdout
 
-        # Dismiss cookies (prefers Reject All) and caches durable selector per domain
+        # Dismiss async-removing cookie banner (prefers Reject All) and caches durable selector per domain
         r_dc1 = run_cli("--json", "dismiss-cookies")
         assert r_dc1.returncode == 0
         dc1 = json.loads(r_dc1.stdout)
@@ -644,7 +699,15 @@ def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
         dc2 = json.loads(r_dc2.stdout)
         assert dc2["dismissed"] is True
         assert dc2.get("from_cache") is True
+
+        # Stubborn banner that ignores click MUST report dismissed=False even on cached path
+        assert run_cli("open", f"http://127.0.0.1:{http_port}/stubborn").returncode == 0
+        dc_stub = _post(int(dport), "dismiss_cookies", {"cached_selectors": ['[data-testid="reject-cookies-btn"]']})
+        assert dc_stub["ok"] is True
+        assert dc_stub["from_cache"] is True
+        assert dc_stub["dismissed"] is False
     finally:
         run_cli("cache", "clear", "--intent", "__cookie_dismiss__")
         run_cli("stop")
         srv.shutdown()
+        shutil.rmtree(STATE_DIR / "profiles" / profile_name, ignore_errors=True)

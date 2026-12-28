@@ -25,14 +25,25 @@ _HEX_SEG_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+def _normalized_netloc(url: str) -> str:
+    p = urllib.parse.urlparse(url)
+    host = (p.hostname or "").lower()
+    if not host:
+        return ""
+    port = p.port
+    if port and not ((p.scheme == "http" and port == 80) or (p.scheme == "https" and port == 443)):
+        return f"{host}:{port}"
+    return host
+
+
 def normalize_url_pattern(url: str) -> str:
-    """Normalize URL to host + path with numeric/hex ID segments generalized to {id}."""
+    """Normalize URL to netloc (host[:port]) + path with numeric/hex ID segments generalized to {id}."""
     if not url:
         return ""
     try:
         p = urllib.parse.urlparse(url)
-        host = (p.hostname or "").lower()
-        if not host:
+        netloc = _normalized_netloc(url)
+        if not netloc:
             return url.split("?", 1)[0].strip().lower()
         segs: list[str] = []
         for seg in (p.path or "").split("/"):
@@ -42,7 +53,7 @@ def normalize_url_pattern(url: str) -> str:
                 segs.append("{id}")
             else:
                 segs.append(seg.lower())
-        return f"{host}/{'/'.join(segs)}" if segs else host
+        return f"{netloc}/{'/'.join(segs)}" if segs else netloc
     except Exception:
         return url.split("?", 1)[0].strip().lower()
 
@@ -170,12 +181,12 @@ def lookup_action(url: str, intent: str) -> dict[str, Any] | None:
     exact = store.get(_cache_key(url, intent))
     if exact:
         return exact
-    # Fallback: same host + same intent (for pages whose path varies slightly)
+    # Fallback: same netloc (host[:port]) + same intent (never collides across ports)
     norm_intent = normalize_intent(intent)
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
-    if host:
+    netloc = _normalized_netloc(url)
+    if netloc:
         for entry in store.values():
-            if entry.get("intent") == norm_intent and str(entry.get("url_pattern", "")).split("/", 1)[0] == host:
+            if entry.get("intent") == norm_intent and str(entry.get("url_pattern", "")).split("/", 1)[0] == netloc:
                 return entry
     return None
 
@@ -185,11 +196,11 @@ def bump_hit(url: str, intent: str, *, healed: bool = False, new_selectors: list
     key = _cache_key(url, intent)
     entry = store.get(key)
     if not entry:
-        # Try host fallback key
+        # Try same netloc (host[:port]) fallback key
         norm_intent = normalize_intent(intent)
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        netloc = _normalized_netloc(url)
         for k, v in store.items():
-            if v.get("intent") == norm_intent and str(v.get("url_pattern", "")).split("/", 1)[0] == host:
+            if v.get("intent") == norm_intent and str(v.get("url_pattern", "")).split("/", 1)[0] == netloc:
                 key, entry = k, v
                 break
     if not entry:

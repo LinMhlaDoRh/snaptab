@@ -103,24 +103,44 @@ def test_daemon_has_resolve_locator_not_resolve_target() -> None:
 
 
 def test_bridge_run_dispatches_each_step() -> None:
-    bridge = ExtensionBridge()
-    seen_ops: list[str] = []
+    """Real TCP WebSocket multi-step `run` dispatch against ExtensionBridge (no mocks)."""
+    import json
+    import socket
+    import websockets
 
-    orig_dispatch = bridge.dispatch
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        ws_port = int(s.getsockname()[1])
 
-    async def fake_dispatch(op: str, params: dict, browser=None):
-        if op == "run":
-            return await orig_dispatch(op, params, browser=browser)
-        seen_ops.append(op)
-        return {"ok": True, "op": op}
+    async def _run() -> None:
+        bridge = ExtensionBridge()
+        seen_ops: list[str] = []
 
-    bridge.dispatch = fake_dispatch  # type: ignore[method-assign]
-    res = asyncio.run(
-        bridge.dispatch("run", {"steps": [{"op": "click", "target": "1"}, {"op": "snap", "diff": True}]})
-    )
-    assert res["ok"] is True
-    assert res["steps_completed"] == 2
-    assert seen_ops == ["click", "snap"]
+        async with websockets.serve(bridge.ws_handler, "127.0.0.1", ws_port):
+            async def _ext_client() -> None:
+                async with websockets.connect(
+                    f"ws://127.0.0.1:{ws_port}",
+                    additional_headers={"Origin": "chrome-extension://snaptabtest"},
+                ) as ws:
+                    await ws.send(json.dumps({"type": "hello", "browser": "chrome"}))
+                    for _ in range(2):
+                        raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                        msg = json.loads(raw)
+                        seen_ops.append(msg["op"])
+                        await ws.send(json.dumps({"id": msg["id"], "ok": True, "op": msg["op"], "items": [], "url": "https://example.com"}))
+
+            task = asyncio.create_task(_ext_client())
+            await asyncio.sleep(0.15)
+            res = await bridge.dispatch(
+                "run",
+                {"steps": [{"op": "click", "target": "1"}, {"op": "snap", "diff": True}]},
+            )
+            await task
+            assert res["ok"] is True
+            assert res["steps_completed"] == 2
+            assert seen_ops == ["click", "snap"]
+
+    asyncio.run(_run())
 
 
 def test_v04_cli_flags() -> None:

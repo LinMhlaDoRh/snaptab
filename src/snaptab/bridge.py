@@ -30,8 +30,8 @@ class ExtensionBridge:
     async def ws_handler(self, ws: ServerConnection) -> None:
         req = getattr(ws, "request", None)
         origin = (req.headers.get("Origin", "") if req and getattr(req, "headers", None) else "").strip().lower()
-        if origin.startswith(("http://", "https://")):
-            await ws.close(1008, "Forbidden web origin")
+        if origin and not origin.startswith(("chrome-extension://", "extension://", "moz-extension://")):
+            await ws.close(1008, "Forbidden origin")
             return
         browser_name = "chrome"
         try:
@@ -162,7 +162,9 @@ class ExtensionBridge:
                 snap_res = await self.dispatch(
                     "snap",
                     {
+                        "detail": params.get("detail", "summary"),
                         "limit": int(params.get("limit", 50)),
+                        "viewport_only": bool(params.get("viewport_only", False)),
                         "diff": want_diff,
                         "hrefs": bool(params.get("hrefs", False)),
                         "all": bool(params.get("all", False)),

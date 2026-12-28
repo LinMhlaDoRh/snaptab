@@ -1,4 +1,4 @@
-"""Live, reproducible benchmark suite for SnapTab v0.6.0 (no mocks, real execution)."""
+"""Live, reproducible benchmark suite for SnapTab v0.7.1 (no mocks, real execution)."""
 
 from __future__ import annotations
 

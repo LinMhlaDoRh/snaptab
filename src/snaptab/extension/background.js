@@ -57,7 +57,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.7.0" }));
+    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.7.1" }));
   };
 
   ws.onmessage = async (event) => {
@@ -695,12 +695,34 @@ function pageTables(opts) {
 
 function pageInteract(action, params) {
   let healed = false;
+  function queryOneDeep(rootNode, sel) {
+    if (!rootNode || !rootNode.querySelector) return null;
+    try {
+      const direct = rootNode.querySelector(sel);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    for (const host of rootNode.querySelectorAll("*")) {
+      if (host.shadowRoot) {
+        const hit = queryOneDeep(host.shadowRoot, sel);
+        if (hit) return hit;
+      }
+      if (host.tagName === "IFRAME") {
+        try {
+          if (host.contentDocument) {
+            const hit = queryOneDeep(host.contentDocument, sel);
+            if (hit) return hit;
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
   function findEl(target) {
     if (target == null) return document.activeElement;
     let s = String(target).trim();
     if (s.startsWith("@")) s = s.slice(1);
     if (/^\d+$/.test(s)) {
-      const direct = document.querySelector(`[data-st-ref="${s}"]`);
+      const direct = queryOneDeep(document, `[data-st-ref="${s}"]`);
       if (direct && direct.isConnected) return direct;
       // Stale-ref auto-healing: if React re-rendered the DOM, re-match cached (tag, label/name)
       const meta = window.__stRefMeta && window.__stRefMeta[s];
@@ -730,7 +752,7 @@ function pageInteract(action, params) {
       }
       return null;
     }
-    return document.querySelector(s);
+    return queryOneDeep(document, s);
   }
 
   function setNativeValue(el, val) {
@@ -915,7 +937,7 @@ function pageSettle(opts) {
   });
 }
 
-function pageDismissCookies(opts) {
+async function pageDismissCookies(opts) {
   const cachedSelectors = Array.isArray(opts && opts.cachedSelectors) ? opts.cachedSelectors : [];
   const isVisible = (el) => {
     if (!el || !el.isConnected) return false;
@@ -923,6 +945,13 @@ function pageDismissCookies(opts) {
     if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
     const r = el.getBoundingClientRect();
     return r.width >= 4 && r.height >= 4;
+  };
+  const waitDismissed = async (el) => {
+    for (let i = 0; i < 6; i++) {
+      if (!isVisible(el)) return true;
+      await new Promise((r) => setTimeout(r, 35));
+    }
+    return !isVisible(el);
   };
   const durableSel = (el) => {
     const tid = el.getAttribute("data-testid") || el.getAttribute("data-test") || "";
@@ -945,7 +974,8 @@ function pageDismissCookies(opts) {
     } catch (_) { el = null; }
     if (el && isVisible(el)) {
       el.click();
-      return { ok: true, dismissed: true, from_cache: true, selector: sel, url: location.href };
+      const dismissed = await waitDismissed(el);
+      return { ok: true, dismissed, clicked: true, from_cache: true, selector: sel, url: location.href };
     }
   }
   const containerSel = [
@@ -978,14 +1008,37 @@ function pageDismissCookies(opts) {
   const sel = durableSel(bestBtn);
   const label = (bestBtn.innerText || bestBtn.textContent || bestBtn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
   bestBtn.click();
-  return { ok: true, dismissed: !isVisible(bestBtn), clicked: true, label, selector: sel, url: location.href };
+  const dismissed = await waitDismissed(bestBtn);
+  return { ok: true, dismissed, clicked: true, label, selector: sel, url: location.href };
 }
 
 function pageInspectTarget(target) {
+  function queryOneDeep(rootNode, sel) {
+    if (!rootNode || !rootNode.querySelector) return null;
+    try {
+      const direct = rootNode.querySelector(sel);
+      if (direct) return direct;
+    } catch (_) { return null; }
+    for (const host of rootNode.querySelectorAll("*")) {
+      if (host.shadowRoot) {
+        const hit = queryOneDeep(host.shadowRoot, sel);
+        if (hit) return hit;
+      }
+      if (host.tagName === "IFRAME") {
+        try {
+          if (host.contentDocument) {
+            const hit = queryOneDeep(host.contentDocument, sel);
+            if (hit) return hit;
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
   let s = String(target == null ? "" : target).trim();
   if (s.startsWith("@")) s = s.slice(1);
   let el = null;
-  if (/^\d+$/.test(s)) el = document.querySelector(`[data-st-ref="${s}"]`);
+  if (/^\d+$/.test(s)) el = queryOneDeep(document, `[data-st-ref="${s}"]`);
   else if (s.startsWith("text=")) {
     const needle = s.slice(5).toLowerCase();
     for (const cand of document.querySelectorAll("a, button, [role='button'], [role='link'], input, label, span, div")) {
@@ -993,7 +1046,7 @@ function pageInspectTarget(target) {
       if (t && t.includes(needle)) { el = cand; break; }
     }
   } else if (s) {
-    try { el = document.querySelector(s); } catch (_) { el = null; }
+    el = queryOneDeep(document, s);
   }
   if (!el) return { ok: false, error: `Element not found: ${target}` };
   return {
@@ -1194,8 +1247,10 @@ async function handleCommand(op, params) {
     if (params.snap) {
       const snapRes = await execInTab(tab.id, pageSnap, [
         {
+          detail: params.detail || "summary",
           limit: params.limit || 50,
           viewportOnly: !!params.viewport_only,
+          all: !!params.all,
           hrefs: !!params.hrefs,
           match: params.match || null,
           only: params.only || null,
@@ -1350,9 +1405,18 @@ async function handleCommand(op, params) {
         const check = await execInTab(
           tab.id,
           (ex, tc) => {
+            function qDeep(rootNode, sel) {
+              if (!rootNode || !rootNode.querySelector) return null;
+              try { const d = rootNode.querySelector(sel); if (d) return d; } catch (_) { return null; }
+              for (const h of rootNode.querySelectorAll("*")) {
+                if (h.shadowRoot) { const hit = qDeep(h.shadowRoot, sel); if (hit) return hit; }
+                if (h.tagName === "IFRAME") { try { if (h.contentDocument) { const hit = qDeep(h.contentDocument, sel); if (hit) return hit; } } catch (_) {} }
+              }
+              return null;
+            }
             if (ex) {
               const s = String(ex).trim().replace(/^@/, "");
-              const el = /^\d+$/.test(s) ? document.querySelector(`[data-st-ref="${s}"]`) : document.querySelector(s);
+              const el = /^\d+$/.test(s) ? qDeep(document, `[data-st-ref="${s}"]`) : qDeep(document, s);
               if (!el) return { ok: false, reason: `Target does not exist: ${ex}` };
             }
             if (tc) {
@@ -1486,8 +1550,10 @@ async function handleCommand(op, params) {
     if (params.snap && !isInternalUrl(tab.url || "")) {
       const snapRes = await execInTab(tab.id, pageSnap, [
         {
+          detail: params.detail || "summary",
           limit: params.limit || 50,
           viewportOnly: !!params.viewport_only,
+          all: !!params.all,
           hrefs: !!params.hrefs,
           match: params.match || null,
           only: params.only || null,

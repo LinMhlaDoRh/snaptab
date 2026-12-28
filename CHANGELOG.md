@@ -1,17 +1,21 @@
 # Changelog
 
-## 0.7.0 — 2026-12-28
+## 0.7.1 — 2026-12-28 *(supersedes retracted `v0.7.0`)*
 
-- **Automatic Self-Healing Action Cache (`src/snaptab/action_cache.py`)**:
-  - Opt-in `--cache-as <intent>` on `click`, `fill`, `type`, `select`, and `press` captures durable DOM selectors (`[data-testid]`, `#id`, `[name]`, `[aria-label]`, `[placeholder]`, `text=...`) keyed by generalized URL pattern (`/order/{id}`) + intent, strictly refusing to cache failed actions or password values.
-  - New `snaptab replay <intent>` executes 0-token warm replay without needing `snap`, and automatically self-heals drifted selectors against a live `snap` when a site redesigns.
-  - New `snaptab cache list|clear` inspection and pruning commands.
-- **Windows UIA `CacheRequest` + Cached Interop DLL (`src/snaptab/desktop.py`)**:
-  - Pre-compiles Win32 interop assembly to `~/.snaptab/SnapTabWin32_v1.dll` once and uses UIA `CacheRequest` + `OrCondition` + `IsOffscreen=false` filtering (Calculator tree walk ~124–134 ms; -20.7% median wall-clock, -44.8% cold-first-run).
-- **Auto Cookie-Banner Dismissal (`snaptab dismiss-cookies`)**:
-  - Prefers `Reject All` over `Accept All`, verifies banner removal, and caches durable selectors per domain under `__cookie_dismiss__` (never learns from failed clicks).
-- **Expanded Live Ability Benchmarks (`benchmarks/run_benchmarks.py`)**:
-  - Added live end-to-end token & latency benchmarks for browser search (**210 tok**), new-tab search (**94 tok**), open-tab reuse (**195 tok**), Windows desktop launch/traverse/diff/close (**627 tok**, 0 screenshots), and action-cache warm replay + self-healing (**32–36 tok**).
+- **Security Hardening**:
+  - **Strict WebSocket `Origin` allowlist (`src/snaptab/bridge.py`)**: Rejects any non-empty WebSocket `Origin` that does not start with `chrome-extension://`, `extension://`, or `moz-extension://`, blocking `Origin: null` (sandboxed `<iframe>` CSWSH) and `file://` in addition to `http://`/`https://`.
+- **Correctness & Reliability Fixes**:
+  - **Deep `@ref` interaction across open Shadow DOM & same-origin `<iframe>`s (`src/snaptab/daemon.py`, `src/snaptab/extension/background.js`)**: `click`, `fill`, `type`, `inspect_target`, and `assert --exists` now resolve `@ref` and CSS targets inside open shadow roots and same-origin iframes (fixing timeouts / `Element not found` on pierced elements).
+  - **Async cookie-banner verification (`src/snaptab/dom.py`, `src/snaptab/extension/background.js`)**: `dismiss-cookies` now awaits bounded visibility polling (~210 ms) after clicking and strictly verifies `!isVisible(el)` on both cached and discovery paths (never falsely reporting `dismissed: true`).
+  - **Port-isolated action cache (`src/snaptab/action_cache.py`)**: Keys and host fallbacks preserve `host:port` (`netloc`) so different local apps on `127.0.0.1:<port>` never collide.
+  - **Consistent `read` TTL cache keys & loud search errors (`src/snaptab/cli.py`, `src/snaptab/web.py`)**: Normalized trailing slashes on `read` TTL cache keys, added optional `EXA_API_KEY` header support, preserved underlying HTTP errors when Jina fallback fails, and made native search channel failures fail loudly instead of silently falling back to web search.
+  - **UIA `CacheRequest` on `app click`/`fill` (`src/snaptab/desktop.py`)**: Upgraded `DesktopController._interact()` to use `CacheRequest` + `IsOffscreen=false` + `AutomationIdProperty` queries.
+  - **Full option parity & zero-mock bridge integration tests**: Forwarded `detail`/`all`/`viewport_only` across `open --snap`, `go --snap`, and post-action snaps; replaced the monkeypatched bridge test with a real TCP/WebSocket `run` test and isolated `--profile` per Playwright integration test (`33/33` passing).
+- **Features Included from 0.7**:
+  - **Automatic Self-Healing Action Cache (`src/snaptab/action_cache.py`)**: `--cache-as <intent>`, `snaptab replay <intent>` (0-token warm replay + automatic self-healing on DOM drift), and `snaptab cache list|clear`.
+  - **Windows UIA `CacheRequest` + Cached Interop DLL (`src/snaptab/desktop.py`)**: Pre-compiled `~/.snaptab/SnapTabWin32_v1.dll` + batched UIA property caching (~124–134 ms Calculator tree walk).
+  - **Per-Domain Cookie Banner Dismissal (`snaptab dismiss-cookies`)**: Prefers `Reject All`, verifies removal, and caches durable selectors per domain.
+  - **Expanded Live Ability Benchmarks (`benchmarks/run_benchmarks.py`)**: End-to-end token & latency measurements for browser search, new-tab search, tab reuse, Windows desktop traversal, and action-cache replay/self-heal.
 
 ## 0.6.0 — 2026-12-28
 

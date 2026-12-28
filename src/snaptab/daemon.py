@@ -85,7 +85,7 @@ class BrowserController:
         channels_to_try: list[str | None] = (
             [self.channel] if self.channel else ["chrome", "msedge", None]
         )
-        last_err: Exception | None = None
+        errors: list[str] = []
         for ch in channels_to_try:
             try:
                 kwargs: dict[str, Any] = {
@@ -100,9 +100,9 @@ class BrowserController:
                 self.channel = ch or "chromium"
                 break
             except Exception as exc:
-                last_err = exc
+                errors.append(f"{ch or 'chromium'}: {exc}")
         if self._ctx is None:
-            raise RuntimeError(f"Failed to launch browser: {last_err}")
+            raise RuntimeError(f"Failed to launch browser ({'; '.join(errors)})")
 
         if not self._ctx.pages:
             self._ctx.new_page()
@@ -152,10 +152,57 @@ class BrowserController:
         if s.startswith("@"):
             s = s[1:]
         if s.isdigit():
-            return p.locator(f'[data-st-ref="{s}"]').first
+            sel = f'[data-st-ref="{s}"]'
+            loc = p.locator(sel).first
+            try:
+                if loc.count() > 0:
+                    return loc
+            except Exception:
+                pass
+            for fr in p.frames:
+                if fr == p.main_frame:
+                    continue
+                try:
+                    floc = fr.locator(sel).first
+                    if floc.count() > 0:
+                        return floc
+                except Exception:
+                    continue
+            return loc
         if s.startswith("text="):
-            return p.get_by_text(s[5:], exact=False).first
-        return p.locator(s).first
+            needle = s[5:]
+            loc = p.get_by_text(needle, exact=False).first
+            try:
+                if loc.count() > 0:
+                    return loc
+            except Exception:
+                pass
+            for fr in p.frames:
+                if fr == p.main_frame:
+                    continue
+                try:
+                    floc = fr.get_by_text(needle, exact=False).first
+                    if floc.count() > 0:
+                        return floc
+                except Exception:
+                    continue
+            return loc
+        loc = p.locator(s).first
+        try:
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
+        for fr in p.frames:
+            if fr == p.main_frame:
+                continue
+            try:
+                floc = fr.locator(s).first
+                if floc.count() > 0:
+                    return floc
+            except Exception:
+                continue
+        return loc
 
     def _maybe_settle(self, params: dict[str, Any]) -> None:
         if params.get("settle"):
@@ -175,7 +222,9 @@ class BrowserController:
             snap_res = self.execute(
                 "snap",
                 {
+                    "detail": params.get("detail", "summary"),
                     "limit": int(params.get("limit", 50)),
+                    "viewport_only": bool(params.get("viewport_only", False)),
                     "diff": bool(params.get("diff")),
                     "hrefs": bool(params.get("hrefs", False)),
                     "all": bool(params.get("all", False)),

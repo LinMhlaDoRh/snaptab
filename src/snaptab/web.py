@@ -24,7 +24,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "snaptab/0.7 (+https://github.com/LinMhlaDoRh/snaptab)"
+USER_AGENT = "snaptab/0.7.1 (+https://github.com/LinMhlaDoRh/snaptab)"
 
 NATIVE_CHANNELS = {
     "web",
@@ -684,6 +684,7 @@ def read_generic_web(url: str) -> dict[str, Any]:
             req_headers["If-Modified-Since"] = validators["last_modified"]
 
     # 1. Fast direct HTTP fetch + 304 conditional cache + SSR/JSON-LD + stdlib clean text
+    http_err_detail: str | None = None
     try:
         status, ct, body, resp_hdrs = _http_get_with_headers(url, headers=req_headers, timeout=12.0)
         if status == 304 and validators:
@@ -732,21 +733,21 @@ def read_generic_web(url: str) -> dict[str, Any]:
                 res["idpi_sanitized"] = True
             return res
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            pass
-    except Exception:
-        pass
+        http_err_detail = f"HTTP {exc.code}"
+    except Exception as exc:
+        http_err_detail = str(exc)
 
     # 2. Jina Reader fallback (handles JS-rendered public articles with 0 local RAM)
     jina = _read_via_jina(url)
     if jina:
         return jina
 
+    err_suffix = f" (direct HTTP failed: {http_err_detail})" if http_err_detail else ""
     return {
         "ok": False,
         "need_browser": True,
         "source": "web-native",
-        "error": "Could not extract clean text via HTTP/Reader (site may require JS or your logged-in browser).",
+        "error": f"Could not extract clean text via HTTP/Reader{err_suffix}.",
     }
 
 
@@ -784,10 +785,14 @@ def _search_exa_free(query: str, limit: int = 5, timeout: float = 15.0) -> list[
         "method": "tools/call",
         "params": {"name": "web_search_exa", "arguments": {"query": query, "numResults": limit}},
     }).encode("utf-8")
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    exa_key = os.environ.get("EXA_API_KEY", "").strip()
+    if exa_key:
+        hdrs["x-api-key"] = exa_key
     try:
         _, _, body = _http_get(
             "https://mcp.exa.ai/mcp",
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            headers=hdrs,
             data=payload,
             timeout=timeout,
         )
@@ -950,13 +955,21 @@ def search_native(channel: str, query: str, limit: int = 5) -> dict[str, Any]:
         exa_items = _search_exa_free(effective_query, limit=limit)
         if exa_items is not None:
             return {"ok": True, "source": "exa-free", "channel": ch, "items": exa_items}
-        ddg_items = _search_ddg_html(effective_query, limit=limit)
+        try:
+            ddg_items = _search_ddg_html(effective_query, limit=limit)
+        except Exception as ddg_exc:
+            return {
+                "ok": False,
+                "source": "web-search",
+                "channel": ch,
+                "error": f"Exa free MCP unavailable/rate-limited (set EXA_API_KEY for dedicated quota) and DuckDuckGo failed: {ddg_exc}",
+            }
         if not ddg_items:
             return {
                 "ok": False,
-                "source": "ddg-html",
+                "source": "web-search",
                 "channel": ch,
-                "error": "No results returned by DuckDuckGo HTML (endpoint may be rate-limiting or blocking automated requests).",
+                "error": "Exa free MCP unavailable/rate-limited (set EXA_API_KEY) and DuckDuckGo HTML returned 0 results.",
             }
         return {"ok": True, "source": "ddg-html", "channel": ch, "items": ddg_items}
     except Exception as exc:

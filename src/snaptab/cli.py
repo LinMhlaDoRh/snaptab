@@ -1052,26 +1052,29 @@ def main() -> None:
 
         if channel in NATIVE_CHANNELS:
             res = search_native(channel, query, limit=args.limit)
-            if res.get("ok"):
+            if res.get("ok") or channel != "web":
                 if args.as_json:
                     print(json.dumps(res, ensure_ascii=False))
                 else:
-                    print(format_native_search(res, max_chars=args.max_chars))
-                sys.exit(0)
+                    out = format_native_search(res, max_chars=args.max_chars)
+                    print(out, file=sys.stdout if res.get("ok") else sys.stderr)
+                sys.exit(0 if res.get("ok") else 1)
 
         if is_reach_installed():
             res = run_reach([channel, "search", query, "--limit", str(args.limit)])
             if args.as_json:
                 print(json.dumps(res, ensure_ascii=False))
             else:
-                print(format_reach_compact(res, max_chars=args.max_chars))
+                out = format_reach_compact(res, max_chars=args.max_chars)
+                print(out, file=sys.stdout if res.get("ok") else sys.stderr)
             sys.exit(0 if res.get("ok") else 1)
 
         res = search_native("web", f"{channel} {query}" if channel != "web" else query, limit=args.limit)
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False))
         else:
-            print(format_native_search(res, max_chars=args.max_chars))
+            out = format_native_search(res, max_chars=args.max_chars)
+            print(out, file=sys.stdout if res.get("ok") else sys.stderr)
         sys.exit(0 if res.get("ok") else 1)
 
     if args.cmd == "reach":
@@ -1110,10 +1113,10 @@ def main() -> None:
         from snaptab.web import format_native_read, grep_lines, is_antibot_text, read_url_native, truncate_text
 
         if not args.browser and not is_attach:
+            norm_url = (args.url if "://" in args.url else f"https://{args.url}").rstrip("/")
             if not args.full and not args.grep and not args.subtitles:
                 from snaptab.cache import get_fresh_cached
 
-                norm_url = args.url if "://" in args.url else f"https://{args.url}"
                 fresh = get_fresh_cached(f"read:{norm_url}", ttl_seconds=60.0)
                 if fresh:
                     if args.as_json:
@@ -1134,7 +1137,7 @@ def main() -> None:
 
                         hdr = f"[{native_res.get('source', 'web')}] {native_res.get('title', '')} | {native_res.get('url', '')}"
                         cached = check_or_store(
-                            f"read:{native_res.get('url', args.url)}",
+                            f"read:{norm_url}",
                             str(native_res.get("text") or "").strip(),
                             max_chars=args.max_chars,
                             allow_dedup=not bool(args.full),
