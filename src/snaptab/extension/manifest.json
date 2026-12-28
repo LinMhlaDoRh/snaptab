@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SnapTab Bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr9Pnt+Lap+g6oWniyBvxoEcJcdqd/0ueVhCq0MPUIVqeqNZ/JhsV2tYG3K5pQTbna5q/74IS42V/pgXHRDUa1ophiEcQusAYFQQg2yxE0hOEsPIBxYPXKTe31dlODprQg8+qZmoVW1RO2U/B414jmXAAgHzW2h1IGcvNu3v2im7fDkhEaqTmcExJiF0ZAYK7Wy414v8xCn2AMFJXRixtzasrixDZY9jMmNIAaJVgtb+0sorBUpJBMf7acugDKuGGabhOB9ppcKRWc1fqpx8jjGrSkqH2NOIedpJ5W+8B+S/zAriZonxnDIExZEkEDNtv1W//Ivz7BU0bHEwAJwlDLQIDAQAB",
   "description": "Zero-prompt bridge letting SnapTab control your open tabs with minimal token usage (no CDP prompt, no automation banner).",
   "permissions": [

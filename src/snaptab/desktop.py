@@ -696,10 +696,28 @@ foreach ($w in $wins) {
 """
             return _run_ps_json(script)
 
+        if op == "foreground_check":
+            res = self._worker.call(
+                "foreground_check",
+                {
+                    "snap_if_dialog": bool(params.get("snap_if_dialog", True)),
+                    "limit": int(params.get("limit", 30)),
+                    "since_ms": int(params.get("since_ms", 0)),
+                },
+            )
+            if res is not None:
+                if res.get("is_dialog") and isinstance(res.get("dialog_snap"), dict):
+                    res["handoff"] = "UIA_DIALOG"
+                return res
+            return {"ok": False, "error": "Persistent .NET UIA worker unavailable for foreground_check"}
+
         if op == "focus":
             query = str(params.get("window") or "").strip()
             if not query:
                 return {"ok": False, "error": "Missing window name/PID to focus"}
+            w_res = self._worker.call("focus", {"window": query})
+            if w_res is not None:
+                return w_res
             script = f"""
 $q = {json.dumps(query)}.ToLower()
 $wins = [SnapTabWin32]::FindWindows($true)
@@ -722,13 +740,16 @@ if (-not $hit) {{
                 return {"ok": False, "error": "Missing app name or executable to launch"}
             if os.name != "nt":
                 return {"ok": False, "error": "App launch is supported on Windows"}
-            # Resolve Start Menu shortcut if not directly on PATH
+            # Resolve Start Menu shortcut if not directly on PATH or known UWP alias
             exe_path = shutil.which(target)
-            if not exe_path and not Path(target).exists():
+            if not exe_path and not Path(target).exists() and target.lower() not in ("calc", "calculator", "settings") and "!" not in target:
                 disc = discover_installed_apps(match=target, limit=5)
                 if disc.get("apps"):
                     exe_path = disc["apps"][0]["path"]
             launch_target = exe_path or target
+            w_res = self._worker.call("launch", {"target": launch_target})
+            if w_res is not None and w_res.get("ok"):
+                return w_res
             try:
                 os.startfile(launch_target)  # type: ignore[attr-defined]
                 return {"ok": True, "launched": launch_target}
@@ -739,6 +760,9 @@ if (-not $hit) {{
             query = str(params.get("window") or "").strip()
             if not query:
                 return {"ok": False, "error": "Missing window name/PID to close"}
+            w_res = self._worker.call("close", {"window": query})
+            if w_res is not None:
+                return w_res
             script = f"""
 $q = {json.dumps(query)}.ToLower()
 $procs = Get-Process | Where-Object {{ $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }}
@@ -777,6 +801,9 @@ if (-not $hit) {{
             if not keys:
                 return {"ok": False, "error": "Missing keys to send"}
             win_q = str(params.get("window") or "")
+            w_res = self._worker.call("keys", {"keys": keys, "window": win_q})
+            if w_res is not None:
+                return w_res
             sk = _to_sendkeys(keys)
             script = f"""
 $q = {json.dumps(win_q)}.ToLower()
@@ -1169,6 +1196,66 @@ if ($action -eq "fill") {{
         return _run_ps_json(script, timeout=20.0)
 
 
+def format_desktop_compact(op: str, res: dict[str, Any]) -> str:
+    """Format a DesktopController result into ultra-compact plain text for CLI & native shim."""
+    if not res.get("ok"):
+        return f"ERROR: {res.get('error', 'unknown error')}\n"
+    if op == "windows":
+        wins = res.get("windows") or []
+        lines = [f"WINDOWS {len(wins)}"]
+        for w in wins:
+            flags = []
+            if w.get("hidden"):
+                flags.append("tray")
+            if w.get("elevated"):
+                flags.append("elevated")
+            tag = f" [{' '.join(flags)}]" if flags else ""
+            title = str(w.get("title", "")).replace("\n", " ").strip()
+            if len(title) > 60:
+                title = title[:59] + "…"
+            lines.append(f"[{w['index']}] {title} | proc={w.get('proc')} pid={w.get('pid')}{tag}")
+        return "\n".join(lines) + "\n"
+    if op == "installed":
+        clis = res.get("clis") or []
+        apps = res.get("apps") or []
+        lines = [f"INSTALLED clis={len(clis)} apps={len(apps)}"]
+        for c in clis:
+            lines.append(f"[cli] {c['name']} — {c.get('desc', '')}")
+        for a in apps:
+            lines.append(f"[app] {a['name']}")
+        return "\n".join(lines) + "\n"
+    if op == "foreground_check":
+        if res.get("is_dialog") and isinstance(res.get("dialog_snap"), dict):
+            ds = res["dialog_snap"]
+            lines = [f"[HANDOFF: UIA_DIALOG] {res.get('title', '')} | class={res.get('class_name', '')} proc={res.get('proc', '')} pid={res.get('pid', 0)}"]
+            for it in ds.get("items") or []:
+                lbl = f' "{it.get("label", "")}"' if it.get("label") else ""
+                lines.append(f"@{it.get('ref')} {it.get('tag')}{lbl}")
+            return "\n".join(lines) + "\n"
+        return f"FOREGROUND proc={res.get('proc', '')} pid={res.get('pid', 0)} class={res.get('class_name', '')} dialog={res.get('is_dialog', False)} title={res.get('title', '')}\n"
+    if op == "snap" or "snap" in res:
+        target = res["snap"] if "snap" in res else res
+        lines = [f"{target.get('title', '')} | {target.get('url', '')}"]
+        if target.get("diff"):
+            if target.get("unchanged"):
+                lines.append("UNCHANGED")
+            else:
+                for it in target.get("items") or []:
+                    lbl = f' "{it.get("label", "")}"' if it.get("label") else ""
+                    val = f'={it.get("value")}' if it.get("value") else ""
+                    lines.append(f"+@{it.get('ref')} {it.get('tag')}{lbl}{val}")
+                for rm in target.get("removed") or []:
+                    lines.append(f"-{rm}")
+        else:
+            for it in target.get("items") or []:
+                lbl = f' "{it.get("label", "")}"' if it.get("label") else ""
+                val = f'={it.get("value")}' if it.get("value") else ""
+                lines.append(f"@{it.get('ref')} {it.get('tag')}{lbl}{val}")
+        return "\n".join(lines) + "\n"
+    summary = {k: v for k, v in res.items() if k != "ok"}
+    return "OK" + (f" {json.dumps(summary, ensure_ascii=False)}" if summary else "") + "\n"
+
+
 def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
     """Serve DesktopController over 127.0.0.1 HTTP for fast, sandbox-safe access."""
     controller = DesktopController()
@@ -1185,12 +1272,14 @@ def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
                 out = json.dumps({"ok": False, "error": err_msg}).encode("utf-8")
                 self.send_response(status_code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("X-SnapTab-Ok", "0")
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
                 return
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            accept = (self.headers.get("Accept") or "").lower()
             try:
                 payload = json.loads(raw)
                 op = payload.get("op", "")
@@ -1200,9 +1289,16 @@ def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
                     res: dict[str, Any] = {"ok": True, "message": "desktop daemon stopping"}
                 else:
                     res = controller.execute(op, params)
-                out = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                is_ok = "1" if res.get("ok") else "0"
+                if "text/plain" in accept:
+                    out = format_desktop_compact(op, res).encode("utf-8")
+                    ctype = "text/plain; charset=utf-8"
+                else:
+                    out = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                    ctype = "application/json; charset=utf-8"
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", ctype)
+                self.send_header("X-SnapTab-Ok", is_ok)
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
@@ -1210,6 +1306,7 @@ def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
                 out = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("X-SnapTab-Ok", "0")
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)

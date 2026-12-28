@@ -120,15 +120,38 @@ def _is_running(port: int) -> dict[str, Any] | None:
 
 def _desktop_status() -> dict[str, Any] | None:
     try:
-        res = _post(DEFAULT_DESKTOP_PORT, "ping", {}, timeout=0.8)
+        res = _post(DEFAULT_DESKTOP_PORT, "ping", {}, timeout=0.6)
         return res if res.get("ok") else None
     except Exception:
         return None
 
 
-def _desktop_exec(op: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Execute a desktop UIA operation via the user-session daemon if running, else via PlatformAdapter."""
+def _ensure_desktop_daemon() -> bool:
+    """Auto-start the warm Windows UIA desktop daemon so consecutive app calls stay <50 ms."""
+    if os.name != "nt" or os.environ.get("SNAPTAB_DESKTOP_DIRECT") == "1":
+        return False
     if _desktop_status():
+        return True
+    try:
+        from snaptab.win_security import spawn_detached_daemon
+
+        log_path = Path.home() / ".snaptab" / "desktop-daemon.log"
+        spawn_detached_daemon(
+            [sys.executable, "-m", "snaptab.desktop", "--port", str(DEFAULT_DESKTOP_PORT)],
+            log_path,
+        )
+        for _ in range(30):
+            time.sleep(0.1)
+            if _desktop_status():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _desktop_exec(op: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Execute a desktop UIA operation via the warm user-session daemon, else direct PlatformAdapter."""
+    if _desktop_status() or _ensure_desktop_daemon():
         return _post(DEFAULT_DESKTOP_PORT, op, params, timeout=30.0)
     from snaptab.desktop import get_platform_adapter
 
@@ -144,7 +167,12 @@ def _print_desktop_result(op: str, res: dict[str, Any], as_json: bool) -> int:
         print(_dump_json(res))
         return 0 if res.get("ok") else 1
     if not res.get("ok"):
-        print(f"ERROR: {res.get('error', 'unknown error')}", file=sys.stderr)
+        code = res.get("code")
+        prefix = f"ERROR [{code}]: " if code else "ERROR: "
+        print(f"{prefix}{res.get('error', 'unknown error')}", file=sys.stderr)
+        for c in res.get("candidates") or []:
+            ctx = f" [ctx: {c.get('ctx')}]" if c.get("ctx") else ""
+            print(f"  @{c.get('zref')} {c.get('role')} \"{c.get('label', '')}\" (score={c.get('score')}){ctx}", file=sys.stderr)
         return 1
     if op == "windows":
         wins = res.get("windows") or []
@@ -169,6 +197,10 @@ def _print_desktop_result(op: str, res: dict[str, Any], as_json: bool) -> int:
             print(f"[app] {a['name']}")
     elif op == "snap":
         print(_format_snap(res))
+    elif op == "foreground_check":
+        from snaptab.desktop import format_desktop_compact
+
+        print(format_desktop_compact("foreground_check", res).rstrip("\n"))
     else:
         if "snap" in res:
             print(_format_snap(res["snap"]))
@@ -332,7 +364,12 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         return 0 if res.get("ok") else 1
 
     if not res.get("ok"):
-        print(f"ERROR: {res.get('error', 'unknown error')}", file=sys.stderr)
+        code = res.get("code")
+        prefix = f"ERROR [{code}]: " if code else "ERROR: "
+        print(f"{prefix}{res.get('error', 'unknown error')}", file=sys.stderr)
+        for c in res.get("candidates") or []:
+            ctx = f" [ctx: {c.get('ctx')}]" if c.get("ctx") else ""
+            print(f"  @{c.get('zref')} {c.get('role')} \"{c.get('label', '')}\" (score={c.get('score')}){ctx}", file=sys.stderr)
         return 1
 
     if op == "snap":
@@ -659,6 +696,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("app", help="Zero-screenshot Windows desktop & installed app control via UI Automation")
     app_sub = sp.add_subparsers(dest="app_cmd", required=True)
     app_sub.add_parser("windows", aliases=["list"], help="List open desktop windows")
+    app_sub.add_parser("foreground", help="Inspect foreground window and auto-snapshot OS dialogs (@dN)")
     asp = app_sub.add_parser("installed", help="Discover installed desktop apps and direct 0-token CLI tools")
     asp.add_argument("--match", default=None, help="Filter by name substring")
     asp.add_argument("--limit", type=int, default=40)
@@ -727,6 +765,24 @@ def build_parser() -> argparse.ArgumentParser:
     csp.add_argument("--intent", default=None, help="Clear only this intent name")
 
     sub.add_parser("dismiss-cookies", help="Dismiss visible cookie/consent banner and cache winning selector per domain")
+
+    sp = sub.add_parser("form-fill", help="IBM 3270 block-mode whole-form fill with live read-back verification")
+    sp.add_argument("values", help="JSON object mapping field names/labels/@refs to values")
+    sp.add_argument("--submit", action="store_true", help="Submit form after verified read-back")
+    sp.add_argument("--allow-sensitive", action="store_true", help="Explicitly allow filling sensitive/password/CVC fields")
+    sp.add_argument("--settle", action="store_true")
+    sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--snap", action="store_true")
+
+    sp = sub.add_parser("find", help="Zero-snap natural target resolution with fail-closed ambiguity gate")
+    sp.add_argument("query", help="Natural query, e.g. 'btn:Run Search' or 'Sign In'")
+    sp.add_argument("--min-score", type=float, default=0.78)
+    sp.add_argument("--min-margin", type=float, default=0.15)
+
+    sp = sub.add_parser("eval-proc", help="In-tab Code Mode: run/cache parameterized JS procedures by SHA hash")
+    sp.add_argument("name", help="Procedure name or cached SHA hash")
+    sp.add_argument("--js", default=None, help="JS arrow function source '(args) => ...' (only needed on first call)")
+    sp.add_argument("--args", dest="proc_args", default=None, help="JSON argument passed to procedure")
 
     sub.add_parser("doctor", help="Show unified status of browser bridge, desktop UIA, native web, and optional agent-reach")
     sub.add_parser("mcp", help="Run the minimal 5-tool MCP server over stdio (<2,000 schema tokens)")
@@ -992,6 +1048,9 @@ def main() -> None:
         elif op_name == "clipboard-secret":
             op_name = "clipboard_secret"
             d_params = {"text": args.text}
+        elif op_name == "foreground":
+            op_name = "foreground_check"
+            d_params = {"snap_if_dialog": True}
 
         res = _desktop_exec(op_name, d_params)
         sys.exit(_print_desktop_result(op_name, res, args.as_json))
@@ -1429,6 +1488,20 @@ def main() -> None:
         params = {"index": args.index}
     elif args.cmd == "screenshot":
         params = {"path": args.path, "full_page": args.full_page}
+    elif args.cmd == "form-fill":
+        params = {
+            "values": args.values,
+            "submit": bool(args.submit),
+            "allow_sensitive": bool(args.allow_sensitive),
+            "settle": bool(args.settle),
+            "diff": bool(args.diff),
+            "snap": bool(args.snap),
+        }
+    elif args.cmd == "find":
+        params = {"query": args.query, "min_score": args.min_score, "min_margin": args.min_margin}
+    elif args.cmd == "eval-proc":
+        parsed_args = json.loads(args.proc_args) if args.proc_args else None
+        params = {"name": args.name, "js": args.js, "args": parsed_args}
 
     if args.cmd == "dismiss-cookies":
         from snaptab.action_cache import bump_hit, lookup_action, record_action
@@ -1530,7 +1603,7 @@ def main() -> None:
         }
         sys.exit(_print_result("replay", fail_res, args.as_json))
 
-    op_to_send = "run" if args.cmd == "macro" else args.cmd
+    op_to_send = {"macro": "run", "form-fill": "form_fill", "eval-proc": "eval_proc"}.get(args.cmd, args.cmd)
     cache_as = getattr(args, "cache_as", None)
     pre_inspect: dict[str, Any] | None = None
     if cache_as and op_to_send in ("click", "fill", "type", "select", "press") and params.get("target") is not None:

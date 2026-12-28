@@ -8,6 +8,7 @@ Layer 4: CaMeL taint-flow capability sink classification.
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import urllib.parse
@@ -18,6 +19,9 @@ from typing import Any
 _INVISIBLE_AND_PUA_RE = re.compile(
     r"[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ue000-\uf8ff\U000e0000-\U000e007f\U000f0000-\U0010ffff]"
 )
+
+# Encoded base64 blob detector (triggers de-obfuscation strictly on candidate encoded spans)
+_B64_SPAN_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
 
 # Layer 3: Fast multi-pattern IDPI detector covering instruction overrides, role hijacks,
 # tool-call/token spoofing, credential exfiltration directives, and delimiter forgery.
@@ -35,7 +39,7 @@ _IDPI_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 # High-risk sinks for CaMeL taint-flow capability gating
-HIGH_RISK_SINKS = frozenset({"eval", "fetch", "keys", "upload"})
+HIGH_RISK_SINKS = frozenset({"eval", "eval_proc", "fetch", "keys", "upload"})
 
 
 def strip_invisible_and_pua(text: str) -> str:
@@ -45,8 +49,23 @@ def strip_invisible_and_pua(text: str) -> str:
     return _INVISIBLE_AND_PUA_RE.sub("", text)
 
 
+def _check_base64_obfuscated_idpi(text: str) -> bool:
+    """Decode candidate base64 spans and test against IDPI patterns (cheap-before-expensive)."""
+    for m in _B64_SPAN_RE.finditer(text):
+        blob = m.group(0)
+        if len(blob) > 2048:
+            continue
+        try:
+            decoded = base64.b64decode(blob, validate=True).decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if decoded and any(p.search(decoded) for p in _IDPI_PATTERNS):
+            return True
+    return False
+
+
 def sanitize_untrusted_text(text: str) -> tuple[str, bool]:
-    """Layers 1 + 3: Strip invisible/PUA chars and redact prompt-injection directives."""
+    """Layers 1 + 3: Strip invisible/PUA chars, check base64 obfuscation, and redact prompt injections."""
     if not text:
         return "", False
     cleaned = strip_invisible_and_pua(text)
@@ -55,6 +74,12 @@ def sanitize_untrusted_text(text: str) -> tuple[str, bool]:
         if pat.search(cleaned):
             flagged = True
             cleaned = pat.sub("[REDACTED_PROMPT_INJECTION]", cleaned)
+    if not flagged and _check_base64_obfuscated_idpi(cleaned):
+        flagged = True
+        cleaned = _B64_SPAN_RE.sub(
+            lambda m: "[REDACTED_OBFUSCATED_INJECTION]" if _check_base64_obfuscated_idpi(m.group(0)) else m.group(0),
+            cleaned,
+        )
     return cleaned, flagged
 
 

@@ -1376,6 +1376,96 @@ async function handleCommand(op, params) {
     return await execInTab(tab.id, pageForms, [{ all: !!params.all }]);
   }
 
+  if (op === "form_fill") {
+    const tab = await resolveTab(null, true);
+    const vals = typeof params.values === "string" ? JSON.parse(params.values) : (params.values || {});
+    return await execInTab(
+      tab.id,
+      (opts) => {
+        const values = (opts && opts.values) || {};
+        const allowSensitive = !!(opts && opts.allowSensitive);
+        const submit = !!(opts && opts.submit);
+        const SENSITIVE_RE = /\b(pass(word|wd|code)?|cvc|cvv|csc|security[-_ ]?code|card[-_ ]?verif|cc[-_ ]?num|card[-_ ]?num|otp|totp|2fa|ssn)\b/i;
+        const q = 'input:not([type="hidden"]), textarea, select, [contenteditable="true"]';
+        const filled = [], mismatches = [], blockedSensitive = [], notFound = [];
+        const used = new Set();
+        let lastForm = null;
+        for (const [k, v] of Object.entries(values)) {
+          const kl = String(k).toLowerCase();
+          const els = Array.from(document.querySelectorAll(q)).filter((el) => {
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return st.display !== "none" && st.visibility !== "hidden" && r.width >= 2 && r.height >= 2 && !used.has(el);
+          });
+          const hit = els.find((el) => {
+            const hay = `${el.name || ""} ${el.id || ""} ${el.getAttribute("aria-label") || ""} ${el.placeholder || ""} ${el.autocomplete || ""}`.toLowerCase();
+            return (el.name || "").toLowerCase() === kl || (el.id || "").toLowerCase() === kl || hay.includes(kl);
+          });
+          if (!hit) { notFound.push(k); continue; }
+          const hay = `${hit.name || ""} ${hit.id || ""} ${hit.getAttribute("aria-label") || ""} ${hit.autocomplete || ""}`;
+          if (((hit.type || "").toLowerCase() === "password" || SENSITIVE_RE.test(hay)) && !allowSensitive) {
+            blockedSensitive.push({ key: k, reason: "ORTHOGONAL_SENSITIVE_DENYLIST" });
+            used.add(hit);
+            continue;
+          }
+          used.add(hit);
+          if (hit.form) lastForm = hit.form;
+          const proto = hit.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : (hit.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+          const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          const prev = hit.value;
+          if (setter) setter.call(hit, String(v)); else hit.value = String(v);
+          if (hit._valueTracker) hit._valueTracker.setValue(prev);
+          hit.dispatchEvent(new Event("input", { bubbles: true }));
+          hit.dispatchEvent(new Event("change", { bubbles: true }));
+          if (String(hit.value) === String(v)) filled.push({ key: k, verified: true });
+          else mismatches.push({ key: k, expected: String(v), actual: String(hit.value) });
+        }
+        let submitted = false;
+        if (submit && !mismatches.length && !blockedSensitive.length && lastForm) {
+          if (typeof lastForm.requestSubmit === "function") lastForm.requestSubmit(); else lastForm.submit();
+          submitted = true;
+        }
+        return { ok: !mismatches.length && !notFound.length && !blockedSensitive.length, filled_count: filled.length, filled, mismatches, blocked_sensitive: blockedSensitive, not_found: notFound, submitted, url: location.href };
+      },
+      [{ values: vals, submit: !!params.submit, allowSensitive: !!params.allow_sensitive }]
+    );
+  }
+
+  if (op === "find") {
+    const tab = await resolveTab(null, true);
+    const q = String(params.query || params.target || "").replace(/^find=/i, "").trim();
+    return await execInTab(
+      tab.id,
+      (opts) => {
+        const qNorm = String(opts.query || "").toLowerCase().trim();
+        const sel = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"]';
+        const scored = [];
+        for (const el of Array.from(document.querySelectorAll(sel))) {
+          const st = window.getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          if (st.display === "none" || st.visibility === "hidden" || r.width < 2 || r.height < 2) continue;
+          const lbl = (el.getAttribute("aria-label") || el.innerText || el.placeholder || el.name || "").replace(/\s+/g, " ").trim();
+          const fl = lbl.toLowerCase();
+          let s = 0;
+          if (fl === qNorm) s = 0.96;
+          else if (fl.startsWith(qNorm)) s = 0.85;
+          else if (fl.includes(qNorm)) s = 0.78;
+          if (s >= 0.5) scored.push({ el, score: s, label: lbl.slice(0, 60), tag: el.tagName.toLowerCase() });
+        }
+        scored.sort((a, b) => b.score - a.score);
+        if (!scored.length) return { ok: false, code: "TARGET_NOT_FOUND", error: `No match for '${opts.query}'` };
+        const margin = scored.length > 1 ? Number((scored[0].score - scored[1].score).toFixed(4)) : 1.0;
+        if (scored[0].score < opts.minScore || (scored.length > 1 && margin < opts.minMargin)) {
+          return { ok: false, code: "AMBIGUOUS_TARGET", margin, candidates: scored.slice(0, 3).map((c, i) => ({ zref: `z${i + 1}`, label: c.label, score: c.score })) };
+        }
+        document.querySelectorAll("[data-st-find-hit]").forEach((e) => e.removeAttribute("data-st-find-hit"));
+        scored[0].el.setAttribute("data-st-find-hit", "1");
+        return { ok: true, selector: '[data-st-find-hit="1"]', label: scored[0].label, score: scored[0].score, margin };
+      },
+      [{ query: q, minScore: Number(params.min_score ?? 0.78), minMargin: Number(params.min_margin ?? 0.15) }]
+    );
+  }
+
   if (op === "tables") {
     const tab = await resolveTab(null, true);
     return await execInTab(tab.id, pageTables, [
@@ -1385,7 +1475,22 @@ async function handleCommand(op, params) {
 
   if (["click", "hover", "fill", "type", "select", "press", "scroll"].includes(op)) {
     const tab = await resolveTab(null, true);
-    const res = await execInTab(tab.id, pageInteract, [op, params]);
+    const effParams = { ...params };
+    const rawTarget = String(effParams.ref != null ? effParams.ref : (effParams.target || "")).trim();
+    if ((op === "click" || op === "fill") && /^find=/i.test(rawTarget)) {
+      const findRes = await handleOp("find", {
+        query: rawTarget.slice(5).trim(),
+        min_score: effParams.min_score ?? 0.78,
+        min_margin: effParams.min_margin ?? 0.15,
+      });
+      if (!findRes || !findRes.ok) return findRes;
+      effParams.target = findRes.selector;
+      delete effParams.ref;
+    } else if ((op === "click" || op === "fill") && /^@?z\d+$/i.test(rawTarget)) {
+      effParams.target = `[data-st-zref="${rawTarget.replace(/^@/, "").toLowerCase()}"]`;
+      delete effParams.ref;
+    }
+    const res = await execInTab(tab.id, pageInteract, [op, effParams]);
     if (res && res.ok && res.trustedKey) {
       try {
         await chrome.tabs.update(tab.id, { active: true });

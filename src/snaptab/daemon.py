@@ -19,12 +19,15 @@ from snaptab.config import STATE_DIR, validate_local_request
 from snaptab.dom import (
     CANVAS_HOOK_JS,
     DISMISS_COOKIES_JS,
+    FIND_TARGET_JS,
+    FORM_FILL_JS,
     FORMS_JS,
     GREP_JS,
     SETTLE_JS,
     SNAP_JS,
     TABLES_JS,
     TEXT_JS,
+    VAC_INSPECT_JS,
     SnapRingBuffer,
     collapse_repeated_items,
     fold_repeating_cards_toon,
@@ -59,6 +62,7 @@ class BrowserController:
         self._shadow_apis = ShadowApiRecorder()
         self._attached_pages: set[int] = set()
         self._op_count: int = 0
+        self._proc_cache: dict[str, str] = {}
         self._start_browser()
 
     def _attach_page_listeners(self, page: Page) -> None:
@@ -192,6 +196,28 @@ class BrowserController:
         if self._active_index >= len(pages):
             self._active_index = len(pages) - 1
         return pages[self._active_index]
+
+    def _check_os_dialog_handoff(self) -> dict[str, Any] | None:
+        """Query the warm Windows UIA desktop daemon (<2 ms) to detect if an OS dialog stole focus."""
+        if os.name != "nt":
+            return None
+        try:
+            import urllib.request
+            from snaptab.config import DEFAULT_DESKTOP_PORT, get_auth_token
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{DEFAULT_DESKTOP_PORT}/",
+                data=b'{"op":"foreground_check","params":{"snap_if_dialog":true,"limit":25}}',
+                headers={"Content-Type": "application/json", "X-SnapTab-Token": get_auth_token()},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("ok") and data.get("is_dialog"):
+                    return data
+        except Exception:
+            return None
+        return None
 
     def close(self) -> None:
         try:
@@ -619,6 +645,81 @@ class BrowserController:
             data = self.page.evaluate(FORMS_JS, {"all": bool(params.get("all", False))})
             return {"ok": "error" not in data, **data}
 
+        if op == "form_fill":
+            vals = params.get("values") or {}
+            if isinstance(vals, str):
+                try:
+                    vals = json.loads(vals)
+                except json.JSONDecodeError as exc:
+                    return {"ok": False, "code": "INVALID_JSON", "error": f"Invalid JSON for form-fill values: {exc}"}
+            if not isinstance(vals, dict):
+                return {"ok": False, "code": "INVALID_JSON", "error": "form_fill requires a JSON object of field values"}
+            data = self.page.evaluate(
+                FORM_FILL_JS,
+                {
+                    "values": vals,
+                    "submit": bool(params.get("submit", False)),
+                    "allowSensitive": bool(params.get("allow_sensitive", False)),
+                },
+            )
+            out_ff = self._attach_post_snap(data, params)
+            if params.get("expect"):
+                from snaptab.policy import verify_evidence_gate
+
+                ok_ev, ev_err = verify_evidence_gate(out_ff, params.get("expect"))
+                if not ok_ev:
+                    return {**out_ff, "ok": False, "code": "EVIDENCE_GATE_FAILED", "error": ev_err}
+                out_ff["evidence_verified"] = True
+            return out_ff
+
+        if op == "find":
+            q = str(params.get("query") or params.get("target") or "").strip()
+            if q.lower().startswith("find="):
+                q = q[5:].strip()
+            return self.page.evaluate(
+                FIND_TARGET_JS,
+                {
+                    "query": q,
+                    "minScore": float(params.get("min_score", 0.78)),
+                    "minMargin": float(params.get("min_margin", 0.15)),
+                },
+            )
+
+        if op == "vac_inspect":
+            target = params.get("ref") if params.get("ref") is not None else params.get("target", "")
+            return self.page.evaluate(VAC_INSPECT_JS, str(target))
+
+        if op == "eval_proc":
+            import hashlib
+
+            js_src = params.get("js")
+            proc_sha = str(params.get("sha") or params.get("name") or "").strip()
+            proc_args = params.get("args")
+            if js_src:
+                h = proc_sha or hashlib.sha256(str(js_src).encode("utf-8")).hexdigest()[:12]
+                self._proc_cache[h] = str(js_src)
+                proc_sha = h
+            if not proc_sha or proc_sha not in self._proc_cache:
+                return {"ok": False, "code": "PROC_NOT_FOUND", "error": f"Cached procedure '{proc_sha}' not found; supply 'js' once to register."}
+            code = self._proc_cache[proc_sha]
+            try:
+                res_val = self.page.evaluate(f"(args) => {{ return ({code})(args); }}", proc_args)
+                return {"ok": True, "sha": proc_sha, "cached": not bool(js_src), "result": res_val}
+            except Exception as exc:
+                return {"ok": False, "sha": proc_sha, "error": str(exc)}
+
+        if op == "upload":
+            target = params.get("ref") if params.get("ref") is not None else params.get("target", 'input[type="file"]')
+            file_path = str(params.get("path") or "").strip()
+            if not file_path:
+                return {"ok": False, "error": "upload requires 'path'"}
+            p_file = Path(file_path).expanduser().resolve()
+            if not p_file.is_file():
+                return {"ok": False, "error": f"File not found: {p_file}"}
+            loc = self._resolve_locator(target)
+            loc.set_input_files(str(p_file))
+            return {"ok": True, "uploaded": p_file.name, "bytes": p_file.stat().st_size, "method": "zero-dialog-set-input-files"}
+
         if op == "tables":
             data = self.page.evaluate(
                 TABLES_JS,
@@ -631,16 +732,72 @@ class BrowserController:
 
         if op == "click":
             target = params.get("ref") if params.get("ref") is not None else params["target"]
-            t_str = str(target).strip().lstrip("@")
-            if t_str.startswith("n") and t_str[1:].isdigit():
-                return self._attach_post_snap(self._cdp_interact_backend_node("click", int(t_str[1:])), params)
+            t_str = str(target).strip()
+            find_meta: dict[str, Any] | None = None
+            if t_str.lower().startswith("find="):
+                find_res = self.page.evaluate(
+                    FIND_TARGET_JS,
+                    {
+                        "query": t_str[5:].strip(),
+                        "minScore": float(params.get("min_score", 0.78)),
+                        "minMargin": float(params.get("min_margin", 0.15)),
+                    },
+                )
+                if not find_res.get("ok"):
+                    return find_res
+                prov = find_res.get("provenance") or {}
+                if prov.get("taint") == "untrusted_3p" and os.environ.get("SNAPTAB_BLOCK_3P_FIND", "1") != "0":
+                    return {
+                        "ok": False,
+                        "code": "BLOCKED_TAINT_3P_ORIGIN",
+                        "error": f"Zero-snap click blocked: target '{find_res.get('label')}' points to untrusted 3rd-party origin '{prov.get('target_origin')}'.",
+                        "provenance": prov,
+                    }
+                find_meta = find_res
+                target = find_res["selector"]
+                t_str = target
+            elif re.match(r"^@?z\d+$", t_str, re.IGNORECASE):
+                z = t_str.lstrip("@").lower()
+                target = f'[data-st-zref="{z}"]'
+                t_str = target
+
+            # Out-of-Band Verifiable Action Card (VAC) gate on irreversible commits
+            if params.get("vac") or os.environ.get("SNAPTAB_VAC_STRICT") == "1":
+                vac = self.page.evaluate(VAC_INSPECT_JS, str(target))
+                if vac.get("ok") and (vac.get("is_irreversible") or vac.get("cross_origin")):
+                    from snaptab.policy import compute_approval_token
+
+                    tok = compute_approval_token("click", {"target": str(target), "vac_origin": vac.get("target_origin", "")})
+                    provided = str(params.get("_approval_token") or os.environ.get("SNAPTAB_APPROVAL_TOKEN") or "")
+                    if provided != tok:
+                        return {
+                            "ok": False,
+                            "code": "VAC_APPROVAL_REQUIRED",
+                            "approval_token": tok,
+                            "vac": vac,
+                            "error": (
+                                f"Out-of-band Verifiable Action Card requires confirmation for irreversible/cross-origin click "
+                                f"'{vac.get('label')}' -> {vac.get('form_method') or 'CLICK'} {vac.get('target_origin')}. "
+                                f"Re-run with SNAPTAB_APPROVAL_TOKEN={tok}"
+                            ),
+                        }
+
+            t_clean = t_str.lstrip("@")
+            if t_clean.startswith("n") and t_clean[1:].isdigit():
+                return self._attach_post_snap(self._cdp_interact_backend_node("click", int(t_clean[1:])), params)
             loc = self._resolve_locator(target)
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
             loc.click(timeout=timeout)
-            return self._attach_post_snap(
-                {"ok": True, "url": self.page.url, "title": self.page.title()}, params
-            )
+            out_res: dict[str, Any] = {"ok": True, "url": self.page.url, "title": self.page.title()}
+            if find_meta:
+                out_res["zero_snap"] = {"label": find_meta.get("label"), "score": find_meta.get("score"), "margin": find_meta.get("margin")}
+            if os.name == "nt" and (params.get("auto_handoff") or os.environ.get("SNAPTAB_AUTO_HANDOFF") == "1"):
+                handoff = self._check_os_dialog_handoff()
+                if handoff:
+                    out_res["handoff"] = "UIA_DIALOG"
+                    out_res["dialog"] = handoff
+            return self._attach_post_snap(out_res, params)
 
         if op == "hover":
             target = params.get("ref") if params.get("ref") is not None else params["target"]
@@ -653,9 +810,28 @@ class BrowserController:
         if op == "fill":
             target = params.get("ref") if params.get("ref") is not None else params["target"]
             text = str(params["text"])
-            t_str = str(target).strip().lstrip("@")
-            if t_str.startswith("n") and t_str[1:].isdigit():
-                return self._attach_post_snap(self._cdp_interact_backend_node("fill", int(t_str[1:]), text=text), params)
+            t_str = str(target).strip()
+            find_meta_f: dict[str, Any] | None = None
+            if t_str.lower().startswith("find="):
+                find_res = self.page.evaluate(
+                    FIND_TARGET_JS,
+                    {
+                        "query": t_str[5:].strip(),
+                        "minScore": float(params.get("min_score", 0.78)),
+                        "minMargin": float(params.get("min_margin", 0.15)),
+                    },
+                )
+                if not find_res.get("ok"):
+                    return find_res
+                find_meta_f = find_res
+                target = find_res["selector"]
+                t_str = target
+            elif re.match(r"^@?z\d+$", t_str, re.IGNORECASE):
+                target = f'[data-st-zref="{t_str.lstrip("@").lower()}"]'
+                t_str = target
+            t_clean = t_str.lstrip("@")
+            if t_clean.startswith("n") and t_clean[1:].isdigit():
+                return self._attach_post_snap(self._cdp_interact_backend_node("fill", int(t_clean[1:]), text=text), params)
             loc = self._resolve_locator(target)
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
@@ -669,7 +845,10 @@ class BrowserController:
                 self.page.keyboard.type(text, delay=10)
             if params.get("submit"):
                 loc.press("Enter")
-            return self._attach_post_snap({"ok": True, "url": self.page.url}, params)
+            fill_out: dict[str, Any] = {"ok": True, "url": self.page.url}
+            if find_meta_f:
+                fill_out["zero_snap"] = {"label": find_meta_f.get("label"), "score": find_meta_f.get("score"), "margin": find_meta_f.get("margin")}
+            return self._attach_post_snap(fill_out, params)
 
         if op == "type":
             target = params.get("ref") if params.get("ref") is not None else params.get("target")
@@ -988,12 +1167,78 @@ class BrowserController:
                     return {"ok": False, "error": f"Invalid op at step {idx}: {step_op}"}
                 step_params = {k: v for k, v in step.items() if k != "op"}
                 last_res = self.execute(step_op, step_params)
+                if step.get("expect") and last_res.get("ok", True):
+                    from snaptab.policy import verify_evidence_gate
+
+                    ok_ev, ev_err = verify_evidence_gate(last_res, step.get("expect"))
+                    if not ok_ev:
+                        return {"ok": False, "code": "EVIDENCE_GATE_FAILED", "error": ev_err, "failed_step": idx, "step": step}
                 completed += 1
                 if not last_res.get("ok", True):
                     return {"ok": False, "failed_step": idx, "step": step, **last_res}
             return {"ok": True, "steps_completed": completed, "last": last_res}
 
         return {"ok": False, "error": f"Unknown operation: {op}"}
+
+
+def _format_daemon_compact(op: str, res: dict[str, Any]) -> str:
+    """Ultra-compact plain-text formatter served directly to the native C CLI shim."""
+    if not res.get("ok"):
+        code = res.get("code")
+        prefix = f"ERROR [{code}]: " if code else "ERROR: "
+        lines = [prefix + str(res.get("error", "unknown error"))]
+        for c in res.get("candidates") or []:
+            ctx = f" [ctx: {c.get('ctx')}]" if c.get("ctx") else ""
+            lines.append(f"  @{c.get('zref')} {c.get('role')} \"{c.get('label', '')}\" (score={c.get('score')}){ctx}")
+        return "\n".join(lines) + "\n"
+    if op == "tabs":
+        tabs = res.get("tabs") or []
+        lines = [f"TABS {len(tabs)}"]
+        for t in tabs:
+            mark = "*" if t.get("active") else " "
+            lines.append(f"{mark}[{t.get('index')}] {t.get('title', '')[:60]} | {t.get('url', '')}")
+        return "\n".join(lines) + "\n"
+    if op == "url":
+        return f"{res.get('url', '')}\n"
+    if op == "eval":
+        val = res.get("value")
+        return (str(val) if not isinstance(val, (dict, list)) else json.dumps(val, ensure_ascii=False)) + "\n"
+    if op == "grep":
+        lines_out = res.get("lines") or []
+        shown = res.get("matches_shown", len(lines_out))
+        tot = res.get("total_matches", shown)
+        hdr = f"GREP {shown}/{tot} (lines={res.get('total_lines', 0)}) | {res.get('url', '')}"
+        return "\n".join([hdr, *[str(ln) for ln in lines_out]]) + "\n"
+    if op == "snap" or "snap" in res:
+        s = res["snap"] if "snap" in res else res
+        if s.get("detail") == "minimal":
+            lms = s.get("landmarks") or []
+            parts = [f"{lm.get('name')}: {lm.get('links', 0)}L/{lm.get('buttons', 0)}B/{lm.get('inputs', 0)}I" for lm in lms]
+            return f"{s.get('title', '')} | {s.get('url', '')}\n" + " | ".join(parts) + "\n"
+        lines = [f"{s.get('title', '')} | {s.get('url', '')}"]
+        if s.get("diff"):
+            if s.get("unchanged"):
+                lines.append("UNCHANGED")
+            else:
+                if s.get("shift"):
+                    lines.append(f"SHIFT {s['shift']}")
+                for it in s.get("items") or []:
+                    lbl = f' "{it.get("label", "")}"' if it.get("label") else ""
+                    lines.append(f"+@{it.get('ref')} {it.get('tag')}{lbl}")
+                for rm in s.get("removed") or []:
+                    lines.append(f"-{rm}")
+        else:
+            for tb in s.get("toon_blocks") or []:
+                lines.append(tb)
+            for it in s.get("items") or []:
+                lbl = f' "{it.get("label", "")}"' if it.get("label") else ""
+                val = f'={it.get("value")}' if it.get("value") else ""
+                lines.append(f"@{it.get('ref')} {it.get('tag')}{lbl}{val}")
+        return "\n".join(lines) + "\n"
+    if op == "form_fill":
+        return f"OK filled={res.get('filled_count', 0)} submitted={res.get('submitted', False)} revealed={res.get('newly_revealed', 0)} | {res.get('url', '')}\n"
+    summary = {k: v for k, v in res.items() if k not in ("ok", "snap")}
+    return "OK" + (f" {json.dumps(summary, ensure_ascii=False)}" if summary else "") + "\n"
 
 
 def run_daemon(
@@ -1016,10 +1261,19 @@ def run_daemon(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send(self, status: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        def _send(self, status: int, payload: dict[str, Any], op: str = "") -> None:
+            accept = (self.headers.get("Accept") or "").lower()
+            is_ok = "1" if payload.get("ok") else "0"
+            if "text/plain" in accept and status == 200:
+                text = _format_daemon_compact(op, payload)
+                body = text.encode("utf-8")
+                ctype = "text/plain; charset=utf-8"
+            else:
+                body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ctype = "application/json; charset=utf-8"
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", ctype)
+            self.send_header("X-SnapTab-Ok", is_ok)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1039,10 +1293,12 @@ def run_daemon(
                 params = payload.get("params", {})
                 if op == "stop":
                     should_stop = True
-                    self._send(200, {"ok": True, "message": "stopping"})
+                    self._send(200, {"ok": True, "message": "stopping"}, op=op)
                     return
                 res = controller.execute(op, params)
-                self._send(200, res)
+                self._send(200, res, op=op)
+            except json.JSONDecodeError as exc:
+                self._send(400, {"ok": False, "code": "INVALID_JSON", "error": f"Invalid JSON request: {exc}"})
             except Exception as exc:
                 self._send(
                     500,

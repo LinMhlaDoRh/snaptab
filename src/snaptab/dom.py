@@ -645,29 +645,64 @@ TABLES_JS = r"""
 
 SETTLE_JS = r"""
 (opts) => new Promise((resolve) => {
-  const idleMs = Math.max(50, Number((opts && opts.idleMs) || 150));
-  const maxMs = Math.max(idleMs, Number((opts && opts.maxMs) || 3000));
+  const idleMs = Math.max(40, Number((opts && opts.idleMs) || 80));
+  const maxMs = Math.max(idleMs, Number((opts && opts.maxMs) || 2500));
+  const targetSel = (opts && opts.target) || null;
   let done = false;
   let idleTimer = null;
   let maxTimer = null;
+  let rafCount = 0;
+
   const observer = new MutationObserver(() => {
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(finish, idleMs);
+    idleTimer = setTimeout(checkStability, idleMs);
   });
-  function finish() {
+
+  function finish(mode) {
     if (done) return;
     done = true;
     observer.disconnect();
     clearTimeout(idleTimer);
     clearTimeout(maxTimer);
-    resolve({ ok: true, settled: true });
+    resolve({ ok: true, settled: true, mode: mode || 'quiescent', visible: document.visibilityState === 'visible' });
   }
+
+  function checkStability() {
+    if (done) return;
+    // Visibility-aware 2-rAF check: skip rAF in background/occluded tabs where Chrome throttles rAF
+    if (document.visibilityState !== 'visible' || typeof requestAnimationFrame !== 'function') {
+      finish('bg-quiescent');
+      return;
+    }
+    const el = targetSel ? document.querySelector(targetSel) : null;
+    const r1 = el ? el.getBoundingClientRect() : null;
+    requestAnimationFrame(() => {
+      if (done) return;
+      rafCount++;
+      const r2 = el ? el.getBoundingClientRect() : null;
+      requestAnimationFrame(() => {
+        if (done) return;
+        rafCount++;
+        if (r1 && r2) {
+          const r3 = el.getBoundingClientRect();
+          const stable = Math.abs(r2.left - r3.left) < 0.5 && Math.abs(r2.top - r3.top) < 0.5
+            && Math.abs(r2.width - r3.width) < 0.5 && Math.abs(r2.height - r3.height) < 0.5;
+          if (!stable && rafCount < 8) {
+            idleTimer = setTimeout(checkStability, 34);
+            return;
+          }
+        }
+        finish('2raf-quiescent');
+      });
+    });
+  }
+
   const target = document.body || document.documentElement;
   if (target) {
-    observer.observe(target, { childList: true, subtree: true });
+    observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'hidden', 'style', 'class', 'aria-busy'] });
   }
-  idleTimer = setTimeout(finish, idleMs);
-  maxTimer = setTimeout(finish, maxMs);
+  idleTimer = setTimeout(checkStability, idleMs);
+  maxTimer = setTimeout(() => finish('timeout'), maxMs);
 })
 """
 
@@ -836,8 +871,18 @@ def _item_sig(item: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def strip_pua(text: str) -> str:
+    """Strip Private Use Area icon-font glyphs (U+E000-U+F8FF, U+F0000-U+10FFFF)."""
+    if not text:
+        return ""
+    return re.sub(r"[\ue000-\uf8ff\U000f0000-\U0010ffff]", "", text)
+
+
 def estimate_tokens(text: str) -> int:
-    """Script-aware UTF-8 BPE token estimator (replaces inaccurate len(text)//4 on CJK/JSON)."""
+    """Script-aware UTF-8 BPE token estimator (strips PUA glyphs, corrects CJK/RTL/JSON vs chars/4)."""
+    if not text:
+        return 0
+    text = strip_pua(text)
     if not text:
         return 0
     latin = 0
@@ -1270,3 +1315,513 @@ class SnapRingBuffer:
             base = self.get_by_seq(tab_key, since_seq)
             return compute_snap_diff(base, curr)
         return compute_snap_diff(self.get_previous(tab_key), curr)
+
+
+# ---------------------------------------------------------------------------
+# Wave 1: IBM 3270 Block-Mode Form Engine (Chromium 3-stage + orthogonal secret denylist)
+# ---------------------------------------------------------------------------
+FORM_FILL_JS = r"""
+(opts) => {
+  const values = (opts && opts.values && typeof opts.values === 'object') ? opts.values : {};
+  const allowSensitive = !!(opts && opts.allowSensitive);
+  const submit = !!(opts && opts.submit);
+  const query = 'input:not([type="hidden"]), textarea, select, [contenteditable="true"], [role="textbox"], [role="combobox"], [role="checkbox"], [role="switch"]';
+
+  // Orthogonal Secret & Payment Denylist (prevents Chromium bug 523229759 priority inversion)
+  const SENSITIVE_RE = /\b(pass(word|wd|code)?|cvc|cvv|csc|cc[-_]?csc|security[-_ ]?code|card[-_ ]?verif|cc[-_ ]?num(ber)?|card[-_ ]?num(ber)?|credit[-_ ]?card|otp|totp|2fa|one[-_ ]?time[-_ ]?code|ssn|social[-_ ]?sec|pin)\b/i;
+
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2;
+  }
+
+  function getLabel(el) {
+    let lbl = el.getAttribute('aria-label') || el.getAttribute('title') || '';
+    if (!lbl && el.id) {
+      try {
+        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (l) lbl = l.innerText || l.textContent || '';
+      } catch (_) {}
+    }
+    if (!lbl) {
+      const p = el.closest('label');
+      if (p) lbl = p.innerText || p.textContent || '';
+    }
+    return String(lbl).replace(/\s+/g, ' ').trim();
+  }
+
+  function isSensitiveField(el, meta) {
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (t === 'password') return true;
+    if (['current-password', 'new-password', 'cc-number', 'cc-csc', 'one-time-code'].includes(ac)) return true;
+    const hay = `${meta.name} ${meta.id} ${meta.label} ${meta.placeholder} ${ac}`;
+    return SENSITIVE_RE.test(hay);
+  }
+
+  function classifyField(el, meta) {
+    // Stage 1: Explicit autocomplete attribute
+    const ac = (el.getAttribute('autocomplete') || '').trim().toLowerCase();
+    if (ac && ac !== 'off' && ac !== 'on') return ac;
+    // Stage 2: Local regex heuristics over name/id/label/placeholder/type
+    const hay = `${meta.name} ${meta.id} ${meta.label} ${meta.placeholder} ${meta.type}`.toLowerCase();
+    if (meta.type === 'email' || /\be[-_ ]?mail\b/.test(hay)) return 'email';
+    if (meta.type === 'tel' || /\b(phone|tel|mobile)\b/.test(hay)) return 'tel';
+    if (/\b(first[-_ ]?name|given[-_ ]?name|fname)\b/.test(hay)) return 'given-name';
+    if (/\b(last[-_ ]?name|family[-_ ]?name|surname|lname)\b/.test(hay)) return 'family-name';
+    if (/\b(full[-_ ]?name|your[-_ ]?name|^name$)\b/.test(hay)) return 'name';
+    if (/\b(user[-_ ]?name|login|handle)\b/.test(hay)) return 'username';
+    if (/\b(zip|postal[-_ ]?code|postcode)\b/.test(hay)) return 'postal-code';
+    if (/\b(city|town|locality)\b/.test(hay)) return 'address-level2';
+    if (/\b(state|province|region)\b/.test(hay)) return 'address-level1';
+    if (/\b(country)\b/.test(hay)) return 'country';
+    if (/\b(address|street)\b/.test(hay)) return 'street-address';
+    if (/\b(company|org|organization)\b/.test(hay)) return 'organization';
+    if (/\b(search|query|q)\b/.test(hay)) return 'search';
+    return meta.name || meta.id || meta.label || 'unknown';
+  }
+
+  function setNativeValue(el, val) {
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (type === 'checkbox' || type === 'radio' || el.getAttribute('role') === 'checkbox' || el.getAttribute('role') === 'switch') {
+      const want = (val === true || String(val).toLowerCase() === 'true' || String(val) === '1' || String(val).toLowerCase() === 'on');
+      const cur = !!(el.checked || el.getAttribute('aria-checked') === 'true');
+      if (cur !== want) el.click();
+      return String(!!(el.checked || el.getAttribute('aria-checked') === 'true'));
+    }
+    if (tag === 'select') {
+      const want = String(val).trim().toLowerCase();
+      let matched = null;
+      for (const opt of Array.from(el.options)) {
+        if (opt.value.toLowerCase() === want || opt.text.trim().toLowerCase() === want || opt.text.trim().toLowerCase().includes(want)) {
+          matched = opt.value;
+          break;
+        }
+      }
+      if (matched !== null) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+        if (setter) setter.call(el, matched); else el.value = matched;
+        if (el._valueTracker) el._valueTracker.setValue('');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return String(el.value || '');
+    }
+    if (el.isContentEditable) {
+      el.focus();
+      el.textContent = String(val);
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: String(val) }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return String(el.innerText || el.textContent || '').trim();
+    }
+    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    const prev = el.value;
+    if (setter) setter.call(el, String(val)); else el.value = String(val);
+    if (el._valueTracker) el._valueTracker.setValue(prev);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return String(el.value || '');
+  }
+
+  function scanFields() {
+    const out = [];
+    let ref = 0;
+    for (const el of Array.from(document.querySelectorAll(query))) {
+      if (!isVisible(el)) continue;
+      ref += 1;
+      const meta = {
+        el,
+        ref,
+        tag: el.tagName.toLowerCase(),
+        type: (el.getAttribute('type') || '').toLowerCase(),
+        name: (el.getAttribute('name') || '').trim(),
+        id: (el.id || '').trim(),
+        label: getLabel(el),
+        placeholder: (el.getAttribute('placeholder') || '').trim(),
+        testid: (el.getAttribute('data-testid') || '').trim(),
+      };
+      meta.semantic = classifyField(el, meta);
+      meta.sensitive = isSensitiveField(el, meta);
+      out.push(meta);
+    }
+    return out;
+  }
+
+  function matchField(key, fields, usedEls) {
+    const k = String(key).trim();
+    const kl = k.toLowerCase();
+    // Exact @ref match
+    const refM = k.match(/^@?(\d+)$/);
+    if (refM) {
+      const rnum = Number(refM[1]);
+      return fields.find(f => f.ref === rnum && !usedEls.has(f.el)) || null;
+    }
+    // Exact name / id / testid / semantic match
+    for (const f of fields) {
+      if (usedEls.has(f.el)) continue;
+      if (f.name.toLowerCase() === kl || f.id.toLowerCase() === kl || f.testid.toLowerCase() === kl || f.semantic.toLowerCase() === kl) {
+        return f;
+      }
+    }
+    // Fuzzy label / placeholder contains
+    for (const f of fields) {
+      if (usedEls.has(f.el)) continue;
+      const hay = `${f.label} ${f.placeholder} ${f.name} ${f.id}`.toLowerCase();
+      if (hay.includes(kl)) return f;
+    }
+    return null;
+  }
+
+  const remaining = Object.entries(values);
+  const usedEls = new Set();
+  const filled = [];
+  const mismatches = [];
+  const blockedSensitive = [];
+  const notFound = [];
+  const initialCount = scanFields().length;
+  let lastForm = null;
+
+  // Up to 2 passes to catch dependent fields revealed after earlier selections (e.g. Country -> State)
+  let pending = remaining;
+  for (let pass = 0; pass < 2 && pending.length > 0; pass++) {
+    const nextPending = [];
+    for (const [key, val] of pending) {
+      const fields = scanFields();
+      const f = matchField(key, fields, usedEls);
+      if (!f) {
+        nextPending.push([key, val]);
+        continue;
+      }
+      const explicitRef = /^@?\d+$/.test(String(key).trim());
+      if (f.sensitive && !allowSensitive && !explicitRef) {
+        blockedSensitive.push({ key, field: f.name || f.id || f.label, reason: 'ORTHOGONAL_SENSITIVE_DENYLIST' });
+        usedEls.add(f.el);
+        continue;
+      }
+      if (f.el.disabled) {
+        nextPending.push([key, val]);
+        continue;
+      }
+      usedEls.add(f.el);
+      if (f.el.form) lastForm = f.el.form;
+      const readback = setNativeValue(f.el, val);
+      const wantStr = (typeof val === 'boolean') ? String(val) : String(val);
+      const okMatch = (f.tag === 'select')
+        ? (readback.toLowerCase() === wantStr.toLowerCase() || (f.el.selectedOptions[0]?.text || '').trim().toLowerCase().includes(wantStr.toLowerCase()))
+        : (readback === wantStr);
+      if (okMatch) {
+        filled.push({ key, ref: f.ref, field: f.name || f.id || f.label || f.semantic, semantic: f.semantic, verified: true });
+      } else {
+        mismatches.push({ key, ref: f.ref, expected: wantStr, actual: readback });
+      }
+    }
+    pending = nextPending;
+  }
+
+  for (const [k] of pending) notFound.push(k);
+  const finalFields = scanFields();
+  const newlyRevealed = Math.max(0, finalFields.length - initialCount);
+
+  let submitted = false;
+  if (submit && blockedSensitive.length === 0 && mismatches.length === 0) {
+    if (lastForm) {
+      if (typeof lastForm.requestSubmit === 'function') {
+        lastForm.requestSubmit();
+      } else {
+        lastForm.submit();
+      }
+      submitted = true;
+    } else {
+      const btn = document.querySelector('button[type="submit"], input[type="submit"]');
+      if (btn && isVisible(btn)) { btn.click(); submitted = true; }
+    }
+  }
+
+  return {
+    ok: mismatches.length === 0 && notFound.length === 0 && blockedSensitive.length === 0,
+    filled_count: filled.length,
+    filled,
+    mismatches,
+    blocked_sensitive: blockedSensitive,
+    not_found: notFound,
+    newly_revealed: newlyRevealed,
+    submitted,
+    url: location.href,
+  };
+}
+"""
+
+# ---------------------------------------------------------------------------
+# Wave 2: Zero-Snap Natural Targeting (find= Stage-1 Scorer + Fail-Closed Margin + ProvDOM)
+# ---------------------------------------------------------------------------
+FIND_TARGET_JS = r"""
+(opts) => {
+  const rawQuery = String((opts && opts.query) || '').trim();
+  const minScore = Number((opts && opts.minScore) ?? 0.78);
+  const minMargin = Number((opts && opts.minMargin) ?? 0.15);
+  const pageOrigin = location.origin || '';
+  if (!rawQuery) return { ok: false, code: 'EMPTY_QUERY', error: 'find= requires a non-empty query' };
+
+  // Parse optional role prefix like "btn:Run Search", "input:Email", "link:Sign In"
+  let roleHint = '';
+  let textQuery = rawQuery;
+  const roleM = rawQuery.match(/^(btn|button|link|a|input|edit|sel|select|chk|checkbox|radio|tab|menu):(.+)$/i);
+  if (roleM) {
+    roleHint = roleM[1].toLowerCase();
+    textQuery = roleM[2].trim();
+  }
+  const qNorm = textQuery.toLowerCase().replace(/\s+/g, ' ').trim();
+  const qTokens = qNorm.split(/[^a-z0-9]+/).filter(Boolean);
+
+  const querySel = [
+    'a[href]', 'button', 'input:not([type="hidden"])', 'textarea', 'select',
+    '[role="button"]', '[role="link"]', '[role="tab"]', '[role="menuitem"]',
+    '[role="checkbox"]', '[role="radio"]', '[role="combobox"]', '[role="textbox"]',
+    '[role="switch"]', '[contenteditable="true"]', '[onclick]',
+    'div[tabindex]:not([tabindex="-1"])', 'span[tabindex]:not([tabindex="-1"])'
+  ].join(',');
+
+  function isInteractiveVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('[inert], [hidden], [aria-hidden="true"]')) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    return true;
+  }
+
+  function normRole(el) {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'button' || role === 'button' || (tag === 'input' && ['submit', 'button', 'reset'].includes(type))) return 'btn';
+    if (tag === 'a' || role === 'link') return 'link';
+    if (tag === 'select' || role === 'combobox') return 'sel';
+    if (type === 'checkbox' || role === 'checkbox' || role === 'switch') return 'chk';
+    if (type === 'radio' || role === 'radio') return 'radio';
+    if (role === 'tab') return 'tab';
+    if (role === 'menuitem') return 'menu';
+    if (tag === 'input' || tag === 'textarea' || role === 'textbox' || el.isContentEditable) return 'input';
+    return tag;
+  }
+
+  function roleCanonical(h) {
+    if (['btn', 'button'].includes(h)) return 'btn';
+    if (['link', 'a'].includes(h)) return 'link';
+    if (['input', 'edit'].includes(h)) return 'input';
+    if (['sel', 'select'].includes(h)) return 'sel';
+    if (['chk', 'checkbox'].includes(h)) return 'chk';
+    return h;
+  }
+
+  function getLabel(el) {
+    const parts = [];
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const ph = (el.getAttribute('placeholder') || '').trim();
+    const title = (el.getAttribute('title') || '').trim();
+    const testid = (el.getAttribute('data-testid') || '').trim();
+    const name = (el.getAttribute('name') || '').trim();
+    const ac = (el.getAttribute('autocomplete') || '').trim();
+    let forLbl = '';
+    if (el.id) {
+      try {
+        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (l) forLbl = (l.innerText || l.textContent || '').trim();
+      } catch (_) {}
+    }
+    if (!forLbl) {
+      const p = el.closest('label');
+      if (p) forLbl = (p.innerText || p.textContent || '').trim();
+    }
+    const vis = (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes((el.type || '').toLowerCase()))
+      ? (el.value || '').trim()
+      : (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    for (const s of [aria, forLbl, vis, ph, title, testid, name, ac]) {
+      if (s && !parts.includes(s)) parts.push(s);
+    }
+    return { primary: aria || forLbl || vis || ph || name || testid || '', fields: parts };
+  }
+
+  function getContextHint(el) {
+    const row = el.closest('tr, li, article, section, [role="row"], [role="listitem"], [role="dialog"], form');
+    if (!row) return '';
+    const txt = (row.innerText || row.textContent || '').replace(/\s+/g, ' ').trim();
+    return txt.slice(0, 48);
+  }
+
+  function getProvenance(el) {
+    // ProvDOM script-origin & cross-origin action provenance check
+    let taint = 'first_party';
+    let targetOrigin = pageOrigin;
+    const form = el.form || el.closest('form');
+    const actionAttr = form ? (form.getAttribute('action') || '') : '';
+    const hrefAttr = el.getAttribute('href') || '';
+    const checkUrl = actionAttr || hrefAttr;
+    if (checkUrl && /^https?:\/\//i.test(checkUrl)) {
+      try {
+        const u = new URL(checkUrl, location.href);
+        targetOrigin = u.origin;
+        if (pageOrigin && u.origin !== pageOrigin) taint = 'untrusted_3p';
+      } catch (_) {}
+    }
+    if (el.closest('[data-st-taint="untrusted_3p"], [data-third-party="true"], .ad, .sponsored')) {
+      taint = 'untrusted_3p';
+    }
+    return { taint, target_origin: targetOrigin, form_action: actionAttr, form_method: form ? (form.method || 'GET').toUpperCase() : '' };
+  }
+
+  function scoreText(fields) {
+    let best = 0;
+    for (const raw of fields) {
+      const f = raw.toLowerCase().replace(/\s+/g, ' ').trim();
+      if (!f) continue;
+      if (f === qNorm) { best = Math.max(best, 0.70); continue; }
+      if (f.startsWith(qNorm) || qNorm.startsWith(f)) {
+        const ratio = Math.min(f.length, qNorm.length) / Math.max(f.length, qNorm.length);
+        best = Math.max(best, 0.56 + 0.12 * ratio);
+        continue;
+      }
+      if (f.includes(qNorm)) {
+        const ratio = qNorm.length / Math.max(f.length, 1);
+        best = Math.max(best, 0.50 + 0.14 * ratio);
+        continue;
+      }
+      const fTokens = f.split(/[^a-z0-9]+/).filter(Boolean);
+      if (qTokens.length && fTokens.length) {
+        const setF = new Set(fTokens);
+        let inter = 0;
+        for (const t of qTokens) if (setF.has(t)) inter++;
+        const union = new Set([...qTokens, ...fTokens]).size;
+        const jacc = union ? inter / union : 0;
+        const cov = inter / qTokens.length;
+        best = Math.max(best, 0.65 * (0.6 * cov + 0.4 * jacc));
+      }
+    }
+    return best;
+  }
+
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 800;
+  const activeModal = document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]');
+  const wantRole = roleHint ? roleCanonical(roleHint) : '';
+
+  const scored = [];
+  const allNodes = Array.from(document.querySelectorAll(querySel));
+  for (const el of allNodes) {
+    if (!isInteractiveVisible(el)) continue;
+    const info = getLabel(el);
+    const tScore = scoreText(info.fields);
+    if (tScore < 0.20) continue;
+    const nr = normRole(el);
+    let rBonus = 0.14; // default neutral-positive when no explicit role hint
+    if (wantRole) {
+      rBonus = (nr === wantRole) ? 0.18 : -0.25;
+    }
+    const r = el.getBoundingClientRect();
+    const inVp = r.bottom >= 0 && r.top <= vh && r.right >= 0 && r.left <= vw;
+    const inModal = activeModal && activeModal.contains(el);
+    const sBonus = (inModal ? 0.12 : (inVp ? 0.12 : 0.04));
+    const total = Math.max(0, Math.min(1, tScore + rBonus + sBonus));
+    scored.push({ el, score: Number(total.toFixed(4)), role: nr, label: info.primary.slice(0, 60), ctx: getContextHint(el), prov: getProvenance(el) });
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  if (!scored.length) {
+    return { ok: false, code: 'TARGET_NOT_FOUND', query: rawQuery, error: `No interactive element matching '${rawQuery}'` };
+  }
+
+  const top1 = scored[0];
+  const top2 = scored.length > 1 ? scored[1] : null;
+  const margin = top2 ? Number((top1.score - top2.score).toFixed(4)) : 1.0;
+
+  if (top1.score < minScore || (top2 && margin < minMargin)) {
+    const cands = scored.slice(0, 3).map((c, idx) => {
+      const refId = `z${idx + 1}`;
+      c.el.setAttribute('data-st-zref', refId);
+      return { zref: refId, role: c.role, label: c.label, score: c.score, ctx: c.ctx };
+    });
+    const code = top1.score < minScore ? 'LOW_CONFIDENCE_TARGET' : 'AMBIGUOUS_TARGET';
+    return {
+      ok: false,
+      code,
+      query: rawQuery,
+      top_score: top1.score,
+      margin,
+      candidates: cands,
+      error: `${code} for '${rawQuery}' (top=${top1.score}, margin=${margin})`,
+    };
+  }
+
+  // Stamp deterministic temporary marker for zero-round-trip dispatch
+  document.querySelectorAll('[data-st-find-hit]').forEach(e => e.removeAttribute('data-st-find-hit'));
+  top1.el.setAttribute('data-st-find-hit', '1');
+  return {
+    ok: true,
+    selector: '[data-st-find-hit="1"]',
+    role: top1.role,
+    label: top1.label,
+    score: top1.score,
+    margin,
+    provenance: top1.prov,
+  };
+}
+"""
+
+# ---------------------------------------------------------------------------
+# Wave 3: Out-of-Band Verifiable Action Card (VAC) Inspector
+# ---------------------------------------------------------------------------
+VAC_INSPECT_JS = r"""
+(target) => {
+  const IRREVERSIBLE_RE = /\b(pay|purchase|buy\s+now|place\s+order|checkout|confirm\s+payment|transfer|wire|send\s+money|delete|remove\s+account|destroy|revoke|submit\s+order|send\s+email|publish)\b/i;
+  let el = null;
+  const s = String(target || '').trim();
+  const refM = s.match(/^@?(\d+)$/);
+  if (refM) {
+    el = document.querySelector(`[data-st-ref="${refM[1]}"]`);
+  } else if (s) {
+    try { el = document.querySelector(s); } catch (_) { el = null; }
+  }
+  if (!el) return { ok: false, found: false };
+  const tag = el.tagName.toLowerCase();
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const href = el.getAttribute('href') || '';
+  const form = el.form || el.closest('form');
+  const formAction = form ? (form.getAttribute('action') || location.href) : '';
+  const formMethod = form ? (form.getAttribute('method') || 'GET').toUpperCase() : '';
+  let targetOrigin = location.origin || '';
+  let crossOrigin = false;
+  const dest = formAction || href;
+  if (dest && /^https?:\/\//i.test(dest)) {
+    try {
+      const u = new URL(dest, location.href);
+      targetOrigin = u.origin;
+      crossOrigin = Boolean(location.origin && u.origin !== location.origin);
+    } catch (_) {}
+  }
+  const hasPasswordInForm = form ? !!form.querySelector('input[type="password"]') : false;
+  const isIrreversible = IRREVERSIBLE_RE.test(label) || (hasPasswordInForm && (type === 'submit' || tag === 'button'));
+  return {
+    ok: true,
+    found: true,
+    tag,
+    type,
+    label,
+    page_origin: location.origin || '',
+    target_origin: targetOrigin,
+    cross_origin: crossOrigin,
+    form_action: formAction,
+    form_method: formMethod,
+    has_password_in_form: hasPasswordInForm,
+    is_irreversible: isIrreversible,
+  };
+}
+"""
+

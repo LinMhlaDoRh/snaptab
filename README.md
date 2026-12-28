@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/LinMhlaDoRh/snaptab/releases"><img src="https://img.shields.io/badge/release-v1.0.0-111827?style=flat-square" alt="Release v1.0.0"></a>
+  <a href="https://github.com/LinMhlaDoRh/snaptab/releases"><img src="https://img.shields.io/badge/release-v1.1.0-111827?style=flat-square" alt="Release v1.1.0"></a>
   <a href="https://github.com/LinMhlaDoRh/snaptab/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/LinMhlaDoRh/snaptab/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-2563eb?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
@@ -40,7 +40,7 @@ Most AI browser tools burn thousands of tokens per step on full-page screenshots
 | Vision / Screenshot Loops | ~18,000–32,000 tokens | Rarely | Fragile pixels | Automation bar |
 | Full-Surface Browser MCP (25–75 tools) | ~5,000–17,000+ tokens | Rarely | Separate server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab `v1.0.0`** | **~120–450 tokens** *(~0–35 via `replay` / `macro`; 532-tok 5-tool MCP)* | **Yes (Chrome, Edge, Brave)** | **Yes (`.NET 10` UIA, ~33 ms snap)** | **None (Pinned MV3 + Native Messaging)** |
+| **SnapTab `v1.1.0`** | **~16–450 tokens** *(16 tok 8-field `form-fill`; 32 tok `find=` / `replay`; 532-tok 5-tool MCP)* | **Yes (Chrome, Edge, Brave)** | **Yes (`.NET 10` UIA + `SetWinEventHook`, 718 ms 6-step)** | **None (Pinned MV3 + Native Messaging + 26 ms C Shim)** |
 
 ---
 
@@ -133,7 +133,17 @@ Every number below is measured live on real websites, live browser tabs, and liv
 | **Wikipedia** (`Python`) | 1,209,672 chars (~302,418 tok) | **1,153 chars (~289 tok, -99.90%)** · 309 ms | **1,658 chars (~415 tok, -99.86%)** · 357 ms | **178 chars (~45 tok, -99.99%)** · 529 ms |
 | **GitHub** (`LinMhlaDoRh/snaptab`) | 350,555 chars (~87,639 tok) | **623 chars (~156 tok, -99.82%)** · 415 ms | **1,373 chars (~344 tok, -99.61%)** · 321 ms | **166 chars (~42 tok, -99.95%)** · 378 ms |
 
-### 2. End-to-End Ability Workflows (Total Tokens Across All Steps)
+### 2. `v1.1.0` Speed & Round-Trip Elimination (Live Before vs. After)
+
+| Live Benchmark (Same Machine, Zero Mocks) | Before (`v1.0.0`) | After (`v1.1.0`) | Gain |
+|---|---|---|---|
+| **CLI Cold-Start (`--version`)** | 414.7 ms (Python CLI) | **26.3 ms** (`snaptab-shim.exe`, 167 KB C binary) | **15.8× faster** |
+| **6-Step Windows Calculator Workflow** (`installed`→`launch`→`windows`→`snap`→`snap --diff`→`close`) | 13,856.6 ms (PowerShell hops) | **717.8 ms** (Native C Shim + Warm `.NET 10` UIA) | **19.3× faster** (`app close`: **64.3×**, `app windows`: **42.8×**) |
+| **8-Field Web Form Fill + Submit** | 8,331.1 ms · 132 tok (10 sequential calls) | **94.5 ms · 16 tok** (1-turn IBM 3270 `form-fill --submit`) | **88.1× faster · -87.9% tokens** |
+| **Zero-Snap Natural Click** (`click "find=btn:Submit Order"`) | 2 turns (`snap` + `click`) | **345.3 ms · 32 tok** (1 call, 0 prior `snap`) | **1 LLM turn eliminated** |
+| **Real `#32770` OS Dialog Handoff** | Manual recovery turns | **Push `SetWinEventHook` → `[HANDOFF: UIA_DIALOG]` (`@dN`)** | **Live-verified on Win32 `#32770`** |
+
+### 3. End-to-End Ability Workflows (Total Tokens Across All Steps)
 
 | Live Workflow | Steps Executed | Total Tokens | Wall Time |
 |---|---|---|---|

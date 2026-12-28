@@ -144,6 +144,15 @@ def run_setup(ensure_bridge_fn: Any = None, open_folder: bool = False) -> dict[s
     ext_files = _copy_dir_files(BUNDLED_EXTENSION_DIR, USER_EXTENSION_DIR)
     ext_check = _validate_extension_dir(USER_EXTENSION_DIR)
     nm_info = install_native_messaging_host()
+    shim_path = None
+    if os.name == "nt":
+        try:
+            from snaptab.shim import build_cli_shim
+
+            sp = build_cli_shim(force=False)
+            shim_path = str(sp) if sp else None
+        except Exception:
+            shim_path = None
 
     skill_src = BUNDLED_SKILL_DIR / "SKILL.md"
     installed_skills: list[str] = []
@@ -178,6 +187,7 @@ def run_setup(ensure_bridge_fn: Any = None, open_folder: bool = False) -> dict[s
         "extension_files": ext_files,
         "extension_check": ext_check,
         "native_messaging": nm_info,
+        "cli_shim": shim_path,
         "opened_folder": opened,
         "skills": installed_skills,
         "bridge": bridge_info or {"ok": False},

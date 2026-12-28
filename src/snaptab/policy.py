@@ -27,11 +27,14 @@ MUTATING_OPS = frozenset(
     {
         "click",
         "fill",
+        "form_fill",
         "type",
         "select",
         "press",
         "eval",
+        "eval_proc",
         "fetch",
+        "upload",
         "open",
         "go",
         "newtab",
@@ -39,6 +42,24 @@ MUTATING_OPS = frozenset(
         "dismiss_cookies",
     }
 )
+
+
+def verify_evidence_gate(result: dict[str, Any], expect: dict[str, Any] | None) -> tuple[bool, str]:
+    """NOCA Control 5: Evidence-Gated Completion verifying post-condition artifacts before success."""
+    if not expect:
+        return True, ""
+    if not result.get("ok"):
+        return False, f"EVIDENCE_GATE_FAILED: action itself failed ({result.get('error', 'unknown')})"
+    url_sub = str(expect.get("url_contains") or "").strip()
+    if url_sub:
+        got_url = str(result.get("url") or (result.get("snap") or {}).get("url") or "")
+        if url_sub.lower() not in got_url.lower():
+            return False, f"EVIDENCE_GATE_FAILED: URL '{got_url}' missing '{url_sub}'"
+    if "submitted" in expect and bool(result.get("submitted")) != bool(expect["submitted"]):
+        return False, f"EVIDENCE_GATE_FAILED: expected submitted={expect['submitted']}, got {result.get('submitted')}"
+    if "min_filled" in expect and int(result.get("filled_count", 0)) < int(expect["min_filled"]):
+        return False, f"EVIDENCE_GATE_FAILED: expected >= {expect['min_filled']} filled fields, got {result.get('filled_count', 0)}"
+    return True, ""
 
 _SECRET_RE = re.compile(r"\{\{secret:([A-Za-z0-9_.-]+)\}\}")
 _OBS_REF_RE = re.compile(r"^@?(s[0-9a-f]{8}):(\d+)$", re.IGNORECASE)

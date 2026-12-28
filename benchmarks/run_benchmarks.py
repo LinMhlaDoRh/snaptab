@@ -27,10 +27,17 @@ def _est_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4) if text else 0
 
 
-def _run_cli(args: list[str], timeout: int = 45) -> tuple[int, float, str, str]:
+def _run_cli(args: list[str], timeout: int = 45, use_shim: bool = False) -> tuple[int, float, str, str]:
+    cmd = [sys.executable, "-m", "snaptab.cli", *args]
+    if use_shim and os.name == "nt":
+        from snaptab.shim import get_cli_shim_path
+
+        shim = get_cli_shim_path()
+        if shim is not None:
+            cmd = [str(shim), *args]
     t0 = time.perf_counter()
     p = subprocess.run(
-        [sys.executable, "-m", "snaptab.cli", *args],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -380,8 +387,116 @@ def bench_action_cache_replay() -> dict[str, Any]:
         srv.shutdown()
 
 
+def bench_v110_upgrades() -> dict[str, Any]:
+    """Live head-to-head v1.1.0 benchmarks: Native C Shim, Warm .NET UIA Desktop, 8-Field Form-Fill, Zero-Snap find=, Code Mode."""
+    out: dict[str, Any] = {}
+
+    # 1. CLI cold-start: Python vs Native Win32 C Shim
+    py_times = [_run_cli(["--version"], use_shim=False)[1] for _ in range(5)]
+    out["cli_cold_start_python_ms"] = round(sorted(py_times)[2], 1)
+    if os.name == "nt":
+        shim_times = [_run_cli(["--version"], use_shim=True)[1] for _ in range(5)]
+        out["cli_cold_start_shim_ms"] = round(sorted(shim_times)[2], 1)
+        out["cli_speedup_x"] = round(out["cli_cold_start_python_ms"] / max(0.1, out["cli_cold_start_shim_ms"]), 1)
+
+        # 2. Desktop 6-step Calculator workflow via Native C Shim -> Warm Desktop Daemon -> Warm .NET 10 UIA Worker
+        # Ensure desktop daemon is warm first
+        _run_cli(["app", "windows"], use_shim=False)
+        steps: list[dict[str, Any]] = []
+        tot_ms = 0.0
+        tot_tok = 0
+
+        def _drec(name: str, args: list[str]) -> tuple[int, str]:
+            nonlocal tot_ms, tot_tok
+            rc, ms, stdout, _ = _run_cli(args, use_shim=True)
+            tok = _est_tokens(stdout)
+            tot_ms += ms
+            tot_tok += tok
+            steps.append({"step": name, "rc": rc, "ms": round(ms, 1), "est_tokens": tok})
+            return rc, stdout
+
+        _drec("app installed --match calc", ["app", "installed", "--match", "calc", "--limit", "5"])
+        _drec("app launch calc", ["app", "launch", "calc"])
+        time.sleep(1.2)
+        try:
+            _drec("app windows", ["app", "windows"])
+            _drec("app snap Calculator --limit 25", ["app", "snap", "Calculator", "--limit", "25"])
+            _drec("app snap Calculator --diff", ["app", "snap", "Calculator", "--limit", "25", "--diff"])
+        finally:
+            _drec("app close Calculator", ["app", "close", "Calculator"])
+        out["desktop_6step_native_shim"] = {"steps": steps, "total_ms": round(tot_ms, 1), "total_est_tokens": tot_tok}
+
+    # 3. 8-field form: Step-by-step (snap + 8x fill + click) vs 1-turn IBM 3270 form-fill
+    form_html = b"""<!doctype html><html><head><title>8-Field Form</title></head><body><form id="f" onsubmit="event.preventDefault(); document.getElementById('out').textContent='DONE'">
+      <input name="first_name" placeholder="First"><input name="last_name" placeholder="Last">
+      <input name="email" type="email" placeholder="Email"><input name="phone" type="tel" placeholder="Phone">
+      <input name="company" placeholder="Company"><input name="street" placeholder="Street">
+      <input name="city" placeholder="City"><input name="zip" placeholder="Zip">
+      <button id="go" type="submit">Submit Order</button></form><div id="out">IDLE</div></body></html>"""
+
+    class FH(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(form_html)))
+            self.end_headers()
+            self.wfile.write(form_html)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), FH)
+    hport = srv.server_address[1]
+    dport = str(_free_port())
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        _run_cli(["--port", dport, "open", f"http://127.0.0.1:{hport}/"])
+        # Traditional 10-call Python loop
+        t_seq_ms = 0.0
+        t_seq_tok = 0
+        _, ms, s_out, _ = _run_cli(["--port", dport, "snap"])
+        t_seq_ms += ms
+        t_seq_tok += _est_tokens(s_out)
+        for idx, val in enumerate(["Ada", "Lovelace", "ada@ex.com", "555-0100", "Analytical", "12 St", "London", "SW1A"], start=1):
+            _, ms, o, _ = _run_cli(["--port", dport, "fill", str(idx), val])
+            t_seq_ms += ms
+            t_seq_tok += _est_tokens(o)
+        _, ms, o, _ = _run_cli(["--port", dport, "click", "9"])
+        t_seq_ms += ms
+        t_seq_tok += _est_tokens(o)
+
+        # Reload & run 1-turn IBM 3270 form-fill via Native C Shim
+        _run_cli(["--port", dport, "open", f"http://127.0.0.1:{hport}/"], use_shim=True)
+        payload = json.dumps({"first_name": "Ada", "last_name": "Lovelace", "email": "ada@ex.com", "phone": "555-0100", "company": "Analytical", "street": "12 St", "city": "London", "zip": "SW1A"})
+        rc_ff, ms_ff, o_ff, _ = _run_cli(["--port", dport, "form-fill", payload, "--submit"], use_shim=True)
+
+        # Zero-snap find= via Native C Shim (1 call, 0 prior snap)
+        rc_fn, ms_fn, o_fn, _ = _run_cli(["--port", dport, "click", "find=btn:Submit Order"], use_shim=True)
+
+        out["form_8field_comparison"] = {
+            "sequential_10calls_ms": round(t_seq_ms, 1),
+            "sequential_10calls_est_tokens": t_seq_tok,
+            "block_mode_1call_rc": rc_ff,
+            "block_mode_1call_ms": round(ms_ff, 1),
+            "block_mode_1call_est_tokens": _est_tokens(o_ff),
+            "speedup_x": round(t_seq_ms / max(0.1, ms_ff), 1),
+            "token_reduction_pct": round((1 - _est_tokens(o_ff) / max(1, t_seq_tok)) * 100, 1),
+        }
+        out["zero_snap_find_click"] = {
+            "rc": rc_fn,
+            "ms": round(ms_fn, 1),
+            "est_tokens": _est_tokens(o_fn),
+        }
+    finally:
+        _run_cli(["--port", dport, "stop"])
+        srv.shutdown()
+    return out
+
+
 def main() -> None:
     report = {
+        "v110_upgrades": bench_v110_upgrades(),
         "live_sites": bench_live_sites(),
         "toon_25_cards": bench_toon_25_cards(),
         "tier0_and_304": bench_tier0_and_304(),

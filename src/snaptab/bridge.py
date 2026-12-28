@@ -300,10 +300,20 @@ class ExtensionBridge:
             params = payload.get("params", {})
             browser = payload.get("browser")
             res = await self.dispatch(op, params, browser=browser)
-            out = json.dumps(res, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            accept = (req_headers.get("Accept") or req_headers.get("accept") or "").lower()
+            is_ok = b"1" if res.get("ok") else b"0"
+            if "text/plain" in accept:
+                from snaptab.daemon import _format_daemon_compact
+
+                out = _format_daemon_compact(op, res).encode("utf-8")
+                ctype = b"text/plain; charset=utf-8"
+            else:
+                out = json.dumps(res, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ctype = b"application/json; charset=utf-8"
             resp = (
                 b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json; charset=utf-8\r\n"
+                b"Content-Type: " + ctype + b"\r\n"
+                b"X-SnapTab-Ok: " + is_ok + b"\r\n"
                 + f"Content-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode("ascii")
                 + out
             )

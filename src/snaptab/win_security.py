@@ -288,3 +288,91 @@ class ChildJobObject:
             except Exception:
                 pass
             self._handle = None
+
+
+# Win32 Named Pipe Constants
+PIPE_ACCESS_DUPLEX = 0x00000003
+FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
+PIPE_TYPE_MESSAGE = 0x00000004
+PIPE_READMODE_MESSAGE = 0x00000002
+PIPE_WAIT = 0x00000000
+PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+def build_hardened_pipe_sddl(user_sid: str | None = None) -> str | None:
+    """Build fail-closed SDDL blocking remote SMB clients and Low-Integrity sandboxed renderers."""
+    sid = user_sid or get_current_user_sid()
+    if not sid:
+        return None
+    return f"O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)S:(ML;;NWNR;;;ME)"
+
+
+def create_hardened_named_pipe(pipe_name: str, *, max_instances: int = 1, buf_size: int = 65536) -> int | None:
+    """Create a Win32 Named Pipe with PIPE_REJECT_REMOTE_CLIENTS and fail-closed SDDL.
+
+    Returns the Win32 HANDLE as an int on success, or None if SDDL/pipe creation fails (fail-closed).
+    """
+    if os.name != "nt":
+        return None
+    sddl = build_hardened_pipe_sddl()
+    if not sddl:
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+        kernel32.CreateNamedPipeW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(SECURITY_ATTRIBUTES),
+        ]
+        kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+        sd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, ctypes.byref(sd), None
+        ):
+            return None
+        try:
+            sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+            full_name = pipe_name if pipe_name.startswith(r"\\.\pipe\\") else rf"\\.\pipe\{pipe_name}"
+            open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            pipe_mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
+            h = kernel32.CreateNamedPipeW(
+                full_name,
+                open_mode,
+                pipe_mode,
+                max_instances,
+                buf_size,
+                buf_size,
+                0,
+                ctypes.byref(sa),
+            )
+            if not h or h == INVALID_HANDLE_VALUE:
+                return None
+            return int(h)
+        finally:
+            kernel32.LocalFree(sd)
+    except Exception:
+        return None
