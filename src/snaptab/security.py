@@ -21,7 +21,7 @@ _INVISIBLE_AND_PUA_RE = re.compile(
 )
 
 # Encoded base64 blob detector (triggers de-obfuscation strictly on candidate encoded spans)
-_B64_SPAN_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+_B64_SPAN_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
 
 # Layer 3: Fast multi-pattern IDPI detector covering instruction overrides, role hijacks,
 # tool-call/token spoofing, credential exfiltration directives, and delimiter forgery.

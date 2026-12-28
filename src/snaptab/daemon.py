@@ -1201,7 +1201,7 @@ def _format_daemon_compact(op: str, res: dict[str, Any]) -> str:
     if op == "url":
         return f"{res.get('url', '')}\n"
     if op == "eval":
-        val = res.get("value")
+        val = res.get("result", res.get("value"))
         return (str(val) if not isinstance(val, (dict, list)) else json.dumps(val, ensure_ascii=False)) + "\n"
     if op == "grep":
         lines_out = res.get("lines") or []
