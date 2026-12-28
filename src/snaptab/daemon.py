@@ -17,6 +17,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_
 
 from snaptab.config import STATE_DIR, validate_local_request
 from snaptab.dom import (
+    CANVAS_HOOK_JS,
     DISMISS_COOKIES_JS,
     FORMS_JS,
     GREP_JS,
@@ -28,6 +29,8 @@ from snaptab.dom import (
     collapse_repeated_items,
     fold_repeating_cards_toon,
 )
+from snaptab.shadow_api import ShadowApiRecorder
+from snaptab.web import is_antibot_text
 
 
 def state_file(port: int) -> Path:
@@ -52,21 +55,74 @@ class BrowserController:
         self._browser: Browser | None = None
         self._ctx: BrowserContext | None = None
         self._active_index: int = 0
-        self._ring = SnapRingBuffer(maxlen=32)
+        self._ring = SnapRingBuffer(maxlen=32, db_path=STATE_DIR / f"ring-{profile}.sqlite")
+        self._shadow_apis = ShadowApiRecorder()
+        self._attached_pages: set[int] = set()
+        self._op_count: int = 0
         self._start_browser()
+
+    def _attach_page_listeners(self, page: Page) -> None:
+        pid = id(page)
+        if pid in self._attached_pages:
+            return
+        self._attached_pages.add(pid)
+        if os.environ.get("SNAPTAB_CANVAS_HOOK") == "1":
+            try:
+                page.add_init_script(CANVAS_HOOK_JS)
+            except Exception:
+                pass
+
+        def _on_response(resp: Any) -> None:
+            try:
+                ct = (resp.headers or {}).get("content-type", "")
+                if "json" not in ct.lower() and "graphql" not in ct.lower():
+                    return
+                req = resp.request
+                body_sample = ""
+                try:
+                    body_sample = resp.text()[:4000]
+                except Exception:
+                    pass
+                self._shadow_apis.record_exchange(
+                    url=resp.url,
+                    method=req.method,
+                    status=resp.status,
+                    content_type=ct,
+                    req_headers=dict(req.headers or {}),
+                    post_data=req.post_data,
+                    sample_body=body_sample,
+                )
+            except Exception:
+                pass
+
+        try:
+            page.on("response", _on_response)
+        except Exception:
+            pass
 
     def _start_browser(self) -> None:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self._pw = sync_playwright().start()
-
-        if self.cdp_url:
+        # Optional Patchright stealth drop-in if installed and requested
+        pw_factory = sync_playwright
+        if os.environ.get("SNAPTAB_STEALTH_ENGINE", "").lower() == "patchright":
             try:
-                self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url, timeout=60000)
+                from patchright.sync_api import sync_playwright as _pr_sync  # type: ignore[import-not-found]
+
+                pw_factory = _pr_sync
+            except Exception:
+                pass
+        self._pw = pw_factory().start()
+
+        # Optional AGPL-isolated external Lightpanda 1.0 CDP worker
+        eff_cdp = self.cdp_url or os.environ.get("SNAPTAB_LIGHTPANDA_CDP")
+        if eff_cdp:
+            try:
+                self._browser = self._pw.chromium.connect_over_cdp(eff_cdp, timeout=60000)
             except Exception as exc:
                 self._pw.stop()
                 self._pw = None
                 raise RuntimeError(
-                    f"Could not attach to live browser at {self.cdp_url}: {exc}\n"
+                    f"Could not attach to live browser at {eff_cdp}: {exc}\n"
                     "Enable remote debugging in Chrome (chrome://inspect/#remote-debugging) "
                     "or start Chrome/Edge/Brave with --remote-debugging-port=9222."
                 ) from exc
@@ -74,9 +130,11 @@ class BrowserController:
                 self._ctx = self._browser.contexts[0]
             else:
                 self._ctx = self._browser.new_context()
-            self.channel = "cdp"
+            self.channel = "lightpanda" if (not self.cdp_url and os.environ.get("SNAPTAB_LIGHTPANDA_CDP")) else "cdp"
             self.headed = True
             self._active_index = 0
+            for pg in self._all_pages():
+                self._attach_page_listeners(pg)
             return
 
         profile_dir = STATE_DIR / "profiles" / self.profile
@@ -94,6 +152,8 @@ class BrowserController:
                     "viewport": {"width": 1280, "height": 800},
                     "args": ["--disable-blink-features=AutomationControlled"],
                 }
+                if os.environ.get("SNAPTAB_BLOCK_SW") == "1":
+                    kwargs["service_workers"] = "block"
                 if ch:
                     kwargs["channel"] = ch
                 self._ctx = self._pw.chromium.launch_persistent_context(**kwargs)
@@ -107,6 +167,8 @@ class BrowserController:
         if not self._ctx.pages:
             self._ctx.new_page()
         self._active_index = 0
+        for pg in self._all_pages():
+            self._attach_page_listeners(pg)
 
     def _all_pages(self) -> list[Page]:
         if self._browser is not None:
@@ -145,6 +207,102 @@ class BrowserController:
                 self._pw.stop()
         except Exception:
             pass
+
+    def _cdp_rescue_closed_shadow(self, max_nodes: int = 20000, max_rescued: int = 20) -> list[dict[str, Any]]:
+        """Bounded CDP DOM.getDocument(pierce=True) rescue for closed Shadow DOM interactive controls."""
+        if self._ctx is None:
+            return []
+        cdp = None
+        try:
+            cdp = self._ctx.new_cdp_session(self.page)
+            doc = cdp.send("DOM.getDocument", {"depth": -1, "pierce": True})
+            root = doc.get("root") if isinstance(doc, dict) else None
+            if not root:
+                return []
+            rescued: list[dict[str, Any]] = []
+            visited = 0
+            interactive_tags = {"BUTTON", "A", "INPUT", "SELECT", "TEXTAREA"}
+
+            def _text_of(node: dict[str, Any]) -> str:
+                if node.get("nodeType") == 3:
+                    return str(node.get("nodeValue") or "").strip()
+                parts = [_text_of(ch) for ch in (node.get("children") or [])]
+                return " ".join(p for p in parts if p).strip()
+
+            def _attrs_dict(node: dict[str, Any]) -> dict[str, str]:
+                arr = node.get("attributes") or []
+                return {arr[i].lower(): arr[i + 1] for i in range(0, len(arr) - 1, 2)}
+
+            def _walk(node: dict[str, Any], in_closed: bool) -> None:
+                nonlocal visited
+                if visited >= max_nodes or len(rescued) >= max_rescued:
+                    return
+                visited += 1
+                if in_closed and node.get("nodeType") == 1:
+                    tag = str(node.get("nodeName") or "").upper()
+                    attrs = _attrs_dict(node)
+                    role = attrs.get("role", "").lower()
+                    if tag in interactive_tags or role in ("button", "link", "textbox", "tab", "checkbox"):
+                        label = (
+                            attrs.get("aria-label")
+                            or attrs.get("title")
+                            or attrs.get("placeholder")
+                            or _text_of(node)
+                        ).strip()
+                        bid = node.get("backendNodeId")
+                        if bid and (label or tag in ("INPUT", "TEXTAREA", "SELECT")):
+                            rescued.append({
+                                "ref": f"n{bid}",
+                                "tag": tag.lower(),
+                                "label": label[:60],
+                                "shadow": "closed",
+                            })
+                for sr in node.get("shadowRoots") or []:
+                    is_closed = str(sr.get("shadowRootType") or "").lower() == "closed"
+                    _walk(sr, in_closed or is_closed)
+                for ch in node.get("children") or []:
+                    _walk(ch, in_closed)
+
+            _walk(root, False)
+            return rescued
+        except Exception:
+            return []
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
+
+    def _cdp_interact_backend_node(self, action: str, backend_id: int, text: str = "") -> dict[str, Any]:
+        """Dispatch click/fill directly to a closed-shadow backendNodeId via CDP box model + Input."""
+        if self._ctx is None:
+            return {"ok": False, "error": "No active browser context for CDP closed-shadow dispatch"}
+        cdp = self._ctx.new_cdp_session(self.page)
+        try:
+            try:
+                cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_id})
+            except Exception:
+                pass
+            bm = cdp.send("DOM.getBoxModel", {"backendNodeId": backend_id})
+            quad = (bm.get("model") or {}).get("content") or []
+            if len(quad) < 8:
+                return {"ok": False, "error": f"Closed-shadow node n{backend_id} has no visible bounding box"}
+            xs = quad[0::2]
+            ys = quad[1::2]
+            cx = sum(xs) / len(xs)
+            cy = sum(ys) / len(ys)
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy})
+            cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+            if action == "fill":
+                cdp.send("Input.insertText", {"text": text})
+            return {"ok": True, "method": "cdp-closed-shadow", "backend_node_id": backend_id, "url": self.page.url, "title": self.page.title()}
+        finally:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
 
     def _resolve_locator(self, target: str | int):
         p = self.page
@@ -252,17 +410,86 @@ class BrowserController:
                 "url": self.page.url if pages else "",
             }
 
+        from snaptab.policy import (
+            get_policy_engine,
+            parse_observation_ref,
+            resolve_secret_placeholders,
+            validate_snap_id,
+        )
+
+        tab_key = f"tab:{self._active_index}"
+        latest_snap_id = self._ring.get_latest_snap_id(tab_key)
+        current_url = ""
+        try:
+            current_url = self.page.url or ""
+        except Exception:
+            pass
+
+        # NOCA Control 2: Observation-bound @<snap_id>:<ref> check
+        eff_params = dict(params)
+        for key in ("ref", "target"):
+            if eff_params.get(key) is not None:
+                req_sid, normalized_ref = parse_observation_ref(eff_params[key])
+                if req_sid:
+                    ok_sid, err_sid = validate_snap_id(req_sid, latest_snap_id)
+                    if not ok_sid:
+                        return {"ok": False, "code": "STALE_REF", "error": err_sid}
+                    eff_params[key] = normalized_ref
+
+        # Declarative Policy Engine (Cedar-style forbid > approve > permit) + CaMeL taint propagation
+        pe = get_policy_engine()
+        is_tainted = bool(eff_params.get("_tainted")) or any(
+            isinstance(v, str) and ("UNTRUSTED_WEB_DATA" in v or "UNTRUSTED_WEB_CONTENT" in v)
+            for v in eff_params.values()
+        )
+        verdict = pe.evaluate(op, eff_params, current_url=current_url, snap_id=latest_snap_id, tainted=is_tainted)
+        if not verdict.get("allowed", True):
+            return {
+                "ok": False,
+                "code": verdict.get("code", "POLICY_FORBID"),
+                "error": verdict.get("error", "Operation denied by policy"),
+                **({"approval_token": verdict["approval_token"]} if verdict.get("approval_token") else {}),
+            }
+
+        # NOCA Control 1: Separation of Authority ({{secret:NAME}} resolution at dispatch time)
+        try:
+            resolved_params, _ = resolve_secret_placeholders(eff_params)
+        except KeyError as exc:
+            return {"ok": False, "code": "MISSING_SECRET", "error": str(exc)}
+
+        # NOCA Control 3: Pre-dispatch WAL for mutating actions
+        pe.log_wal("intent", op, eff_params, snap_id=latest_snap_id)
+        res = self._execute_inner(op, resolved_params)
+        pe.log_wal("done" if res.get("ok") else "error", op, eff_params, ok=bool(res.get("ok")), snap_id=latest_snap_id)
+        return res
+
+    def _execute_inner(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
         if op == "open" or op == "goto":
             url = params["url"]
             if not url.startswith(("http://", "https://", "file://", "about:")):
                 url = "https://" + url
             wait_until = params.get("wait_until", "domcontentloaded")
             timeout = int(params.get("timeout", 30000))
+            self._attach_page_listeners(self.page)
             self.page.goto(url, wait_until=wait_until, timeout=timeout)
+            title = self.page.title()
+            try:
+                body_head = self.page.evaluate("() => ((document.body && document.body.innerText) || '').slice(0, 1500)")
+            except Exception:
+                body_head = ""
+            if is_antibot_text(f"{title}\n{body_head}"):
+                return {
+                    "ok": False,
+                    "code": "BLOCKED_ANTIBOT",
+                    "blocked": True,
+                    "url": self.page.url,
+                    "title": title,
+                    "error": "Anti-bot / CAPTCHA wall detected (BLOCKED_ANTIBOT). Escalate to logged-in --attach tab or stealth backend.",
+                }
             result: dict[str, Any] = {
                 "ok": True,
                 "url": self.page.url,
-                "title": self.page.title(),
+                "title": title,
             }
             if params.get("snap"):
                 snap_res = self.execute(
@@ -296,6 +523,60 @@ class BrowserController:
             res = {"ok": "error" not in data, **data}
             tab_key = f"tab:{self._active_index}"
             if res.get("ok"):
+                # Cross-origin OOPIF child frame collection (same-origin iframes already pierced in SNAP_JS)
+                if params.get("detail", "summary") != "minimal" and isinstance(res.get("items"), list):
+                    main_url = self.page.url or ""
+                    try:
+                        import urllib.parse as _up
+
+                        main_origin = f"{_up.urlparse(main_url).scheme}://{_up.urlparse(main_url).netloc}"
+                    except Exception:
+                        main_origin = ""
+                    next_ref = max((int(it["ref"]) for it in res["items"] if str(it.get("ref", "")).isdigit()), default=0)
+                    for fr in self.page.frames[1:]:
+                        f_url = fr.url or ""
+                        if not f_url or f_url.startswith("about:"):
+                            continue
+                        try:
+                            f_origin = f"{_up.urlparse(f_url).scheme}://{_up.urlparse(f_url).netloc}"
+                            if f_origin == main_origin:
+                                continue
+                            f_data = fr.evaluate(
+                                SNAP_JS,
+                                {
+                                    "detail": "summary",
+                                    "limit": 15,
+                                    "viewportOnly": False,
+                                    "all": bool(params.get("all", False)),
+                                    "hrefs": bool(params.get("hrefs", False)),
+                                    "match": params.get("match"),
+                                    "only": params.get("only"),
+                                },
+                            )
+                            for fit in (f_data.get("items") or []):
+                                next_ref += 1
+                                # Re-tag element in child frame with globally unique ref
+                                old_r = fit["ref"]
+                                try:
+                                    fr.evaluate(
+                                        "([o, n]) => { const e = document.querySelector(`[data-st-ref=\"${o}\"]`); if (e) e.setAttribute('data-st-ref', String(n)); }",
+                                        [old_r, next_ref],
+                                    )
+                                except Exception:
+                                    pass
+                                fit["ref"] = next_ref
+                                fit["oopif"] = True
+                                res["items"].append(fit)
+                                res["total_found"] = int(res.get("total_found", 0)) + 1
+                        except Exception:
+                            continue
+
+                    # Closed Shadow DOM rescue via bounded CDP DOM.getDocument(pierce=True)
+                    closed_items = self._cdp_rescue_closed_shadow()
+                    if closed_items:
+                        res["items"].extend(closed_items)
+                        res["total_found"] = int(res.get("total_found", 0)) + len(closed_items)
+
                 if not params.get("all") and isinstance(res.get("items"), list):
                     rem, toon_blocks = fold_repeating_cards_toon(res["items"])
                     if toon_blocks:
@@ -350,6 +631,9 @@ class BrowserController:
 
         if op == "click":
             target = params.get("ref") if params.get("ref") is not None else params["target"]
+            t_str = str(target).strip().lstrip("@")
+            if t_str.startswith("n") and t_str[1:].isdigit():
+                return self._attach_post_snap(self._cdp_interact_backend_node("click", int(t_str[1:])), params)
             loc = self._resolve_locator(target)
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
@@ -369,6 +653,9 @@ class BrowserController:
         if op == "fill":
             target = params.get("ref") if params.get("ref") is not None else params["target"]
             text = str(params["text"])
+            t_str = str(target).strip().lstrip("@")
+            if t_str.startswith("n") and t_str[1:].isdigit():
+                return self._attach_post_snap(self._cdp_interact_backend_node("fill", int(t_str[1:]), text=text), params)
             loc = self._resolve_locator(target)
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
@@ -629,6 +916,66 @@ class BrowserController:
             self.page.screenshot(path=str(path), full_page=bool(params.get("full_page", False)))
             return {"ok": True, "path": str(path)}
 
+        if op == "vision_crop":
+            sel = str(params.get("selector") or "canvas")
+            max_edge = min(1280, max(128, int(params.get("max_edge", 1280))))
+            out_path = Path(params.get("path") or (STATE_DIR / "vision_crop.png")).expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            canvas_texts: list[Any] = []
+            try:
+                canvas_texts = self.page.evaluate("() => (window.__stCanvasText || []).slice(0, 100)") or []
+            except Exception:
+                pass
+            loc = self._resolve_locator(sel)
+            box = loc.bounding_box()
+            if not box or box["width"] < 2 or box["height"] < 2:
+                return {"ok": False, "error": f"No visible element bounding box for '{sel}'", "canvas_texts": canvas_texts}
+            clip = {
+                "x": max(0.0, float(box["x"])),
+                "y": max(0.0, float(box["y"])),
+                "width": min(float(max_edge), float(box["width"])),
+                "height": min(float(max_edge), float(box["height"])),
+            }
+            self.page.screenshot(path=str(out_path), clip=clip)
+            return {
+                "ok": True,
+                "path": str(out_path),
+                "width": int(round(clip["width"])),
+                "height": int(round(clip["height"])),
+                "canvas_texts": canvas_texts,
+            }
+
+        if op == "shadow_apis":
+            return {
+                "ok": True,
+                "recipes": self._shadow_apis.list_recipes(domain=params.get("domain")),
+            }
+
+        if op == "shadow_replay":
+            key_or_url = str(params.get("key") or params.get("url") or "")
+            if not key_or_url:
+                return {"ok": False, "error": "shadow_replay requires 'key' or 'url'"}
+            cookie_hdr = ""
+            try:
+                if self._ctx is not None:
+                    rec_url = key_or_url if key_or_url.startswith(("http://", "https://")) else ""
+                    if not rec_url:
+                        for r in self._shadow_apis.list_recipes():
+                            if key_or_url in (r.get("key"), r.get("operation_name"), r.get("url")):
+                                rec_url = str(r.get("url") or "")
+                                break
+                    if rec_url:
+                        ck = self._ctx.cookies([rec_url])
+                        if ck:
+                            cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in ck if c.get("name"))
+            except Exception:
+                pass
+            return self._shadow_apis.replay(
+                key_or_url,
+                cookie_header=cookie_hdr,
+                post_data_override=params.get("body"),
+            )
+
         if op == "run":
             steps = params.get("steps", [])
             if not isinstance(steps, list):
@@ -657,6 +1004,10 @@ def run_daemon(
     idle_timeout: int,
     cdp_url: str | None = None,
 ) -> None:
+    from snaptab.win_security import ChildJobObject
+
+    job = ChildJobObject()
+    job.activate()
     controller = BrowserController(profile=profile, headed=headed, channel=channel, cdp_url=cdp_url)
     should_stop = False
     last_activity = time.monotonic()
@@ -666,7 +1017,7 @@ def run_daemon(
             return
 
         def _send(self, status: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -723,6 +1074,7 @@ def run_daemon(
         except Exception:
             pass
         controller.close()
+        job.close()
         try:
             sf.unlink(missing_ok=True)
         except Exception:

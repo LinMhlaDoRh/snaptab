@@ -1,11 +1,36 @@
 // SnapTab Bridge — Manifest V3 Service Worker
-// Connects outbound to ws://127.0.0.1:19226 (snaptab bridge daemon).
+// Bootstraps session auth via Chrome Native Messaging (com.snaptab.bridge) when registered,
+// and connects outbound to ws://127.0.0.1:19226 (snaptab bridge daemon).
 // Uses chrome.tabs + chrome.scripting (NO chrome.debugger, NO CDP prompt, NO automation banner).
 
-const WS_URL = "ws://127.0.0.1:19226";
+const NATIVE_HOST_NAME = "com.snaptab.bridge";
+let WS_URL = "ws://127.0.0.1:19226";
+let bridgeToken = null;
+let nativePort = null;
 let ws = null;
 let connecting = false;
 let activeTabId = null;
+
+function initNativeMessaging() {
+  if (!chrome.runtime || typeof chrome.runtime.connectNative !== "function") return;
+  if (nativePort) return;
+  try {
+    nativePort = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    nativePort.onMessage.addListener((msg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "bridge.ready" && msg.ok) {
+        if (msg.ws_port) WS_URL = `ws://127.0.0.1:${msg.ws_port}`;
+        if (msg.token) bridgeToken = String(msg.token);
+        if (!ws || ws.readyState !== WebSocket.OPEN) connect();
+      }
+    });
+    nativePort.onDisconnect.addListener(() => {
+      nativePort = null;
+    });
+  } catch (_) {
+    nativePort = null;
+  }
+}
 
 function setActiveTabId(tabId) {
   activeTabId = tabId;
@@ -57,7 +82,9 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.7.1" }));
+    const hello = { type: "hello", browser: detectBrowserName(), version: "1.0.0" };
+    if (bridgeToken) hello.token = bridgeToken;
+    ws.send(JSON.stringify(hello));
   };
 
   ws.onmessage = async (event) => {
@@ -108,9 +135,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     }
   }
 });
-chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
-chrome.action.onClicked.addListener(connect);
+chrome.runtime.onStartup.addListener(() => { initNativeMessaging(); connect(); });
+chrome.runtime.onInstalled.addListener(() => { initNativeMessaging(); connect(); });
+chrome.action.onClicked.addListener(() => { initNativeMessaging(); connect(); });
+initNativeMessaging();
 connect();
 
 function isInternalUrl(url) {
@@ -242,7 +270,16 @@ function pageSnap(opts) {
     }
   } catch (_) {}
 
-  function queryAllDeep(rootNode, sel) {
+  function getShadow(host) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(host);
+      }
+    } catch (_) {}
+    return host.shadowRoot || null;
+  }
+
+  function queryAllDeep(rootNode, sel, includeCustomClickables = false) {
     const out = [];
     const seenNodes = new Set();
     function walk(node) {
@@ -251,7 +288,18 @@ function pageSnap(opts) {
         if (!seenNodes.has(el)) { seenNodes.add(el); out.push(el); }
       }
       for (const host of node.querySelectorAll("*")) {
-        if (host.shadowRoot) walk(host.shadowRoot);
+        if (includeCustomClickables && !seenNodes.has(host) && (host.tagName === "DIV" || host.tagName === "SPAN")) {
+          if (!host.closest('a[href], button, [role="button"], [role="link"]')) {
+            const st = window.getComputedStyle(host);
+            const pSt = host.parentElement ? window.getComputedStyle(host.parentElement) : null;
+            if (st.cursor === "pointer" && (!pSt || pSt.cursor !== "pointer") && host.childElementCount <= 4) {
+              seenNodes.add(host);
+              out.push(host);
+            }
+          }
+        }
+        const sr = getShadow(host);
+        if (sr) walk(sr);
         if (host.tagName === "IFRAME") {
           try { if (host.contentDocument) walk(host.contentDocument); } catch (_) {}
         }
@@ -263,7 +311,7 @@ function pageSnap(opts) {
 
   const clean = (s, maxLen = 60) => {
     if (!s) return "";
-    const t = String(s).replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "").replace(/\s+/g, " ").trim();
+    const t = String(s).replace(/[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ue000-\uf8ff]/g, "").replace(/\s+/g, " ").trim();
     return t.length > maxLen ? t.slice(0, maxLen - 1) + "…" : t;
   };
 

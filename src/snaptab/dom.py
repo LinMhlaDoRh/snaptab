@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import collections
+import csv
 import hashlib
+import io
+import json
 import re
+import sqlite3
+import urllib.parse
+from pathlib import Path
 from typing import Any
 
 SNAP_JS = r"""
@@ -36,15 +42,30 @@ SNAP_JS = r"""
     '[role="combobox"]',
     '[role="textbox"]',
     '[role="switch"]',
-    '[contenteditable="true"]'
+    '[contenteditable="true"]',
+    '[onclick]',
+    'div[tabindex]:not([tabindex="-1"])',
+    'span[tabindex]:not([tabindex="-1"])'
   ].join(',');
 
   // Zero-vision Flutter Web accessibility activation
   let flutterA11yEnabled = false;
-  const flutterPlaceholder = document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"], [aria-label="Enable accessibility"]');
+  const flutterPlaceholder = document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"], flt-glass-pane [aria-label="Enable accessibility"], [aria-label="Enable accessibility"]');
   if (flutterPlaceholder && !document.querySelector('flt-semantics')) {
     try { flutterPlaceholder.click(); flutterA11yEnabled = true; } catch (_) {}
   }
+
+  // Zero-vision Google Docs canvas SVG aria-label recovery
+  let docsCanvasLines = [];
+  try {
+    if (location.hostname === 'docs.google.com' || document.querySelector('.kix-rotatingtilemanager-content')) {
+      const svgs = document.querySelectorAll('.kix-rotatingtilemanager-content svg [aria-label]');
+      for (const s of svgs) {
+        const lbl = (s.getAttribute('aria-label') || '').trim();
+        if (lbl && docsCanvasLines.length < 40) docsCanvasLines.push(lbl);
+      }
+    }
+  } catch (_) {}
 
   // Opportunistic zero-cost W3C WebMCP probe (navigator.modelContext)
   let webmcp = false;
@@ -59,8 +80,20 @@ SNAP_JS = r"""
     }
   } catch (_) {}
 
-  // Deep query piercing open Shadow DOM roots and accessible same-origin iframes
-  function queryAllDeep(rootNode, sel) {
+  // Deep query piercing open Shadow DOM roots, same-origin iframes, and differential clickable div/span widgets
+  function hasReactClick(el) {
+    try {
+      for (const k of Object.keys(el)) {
+        if ((k.startsWith('__reactProps$') || k.startsWith('__reactFiber$')) && el[k]) {
+          const obj = k.startsWith('__reactFiber$') ? (el[k].memoizedProps || {}) : el[k];
+          if (typeof obj.onClick === 'function' || typeof obj.onMouseDown === 'function') return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function queryAllDeep(rootNode, sel, includeCustomClickables = false) {
     const out = [];
     const seenNodes = new Set();
     function walk(node) {
@@ -69,6 +102,18 @@ SNAP_JS = r"""
         if (!seenNodes.has(el)) { seenNodes.add(el); out.push(el); }
       }
       for (const host of node.querySelectorAll('*')) {
+        if (includeCustomClickables && !seenNodes.has(host) && (host.tagName === 'DIV' || host.tagName === 'SPAN')) {
+          // Differential cursor:pointer or React fiber onClick, pruning skin spans inside atomic controls
+          if (!host.closest('a[href], button, [role="button"], [role="link"]')) {
+            const st = window.getComputedStyle(host);
+            const pSt = host.parentElement ? window.getComputedStyle(host.parentElement) : null;
+            const diffPointer = st.cursor === 'pointer' && (!pSt || pSt.cursor !== 'pointer');
+            if ((diffPointer || hasReactClick(host)) && host.childElementCount <= 4) {
+              seenNodes.add(host);
+              out.push(host);
+            }
+          }
+        }
         if (host.shadowRoot) walk(host.shadowRoot);
         if (host.tagName === 'IFRAME') {
           try {
@@ -81,9 +126,48 @@ SNAP_JS = r"""
     return out;
   }
 
+  // F6-F8 multi-point shadow-piercing geometric occlusion check
+  function isOccluded(el, rect) {
+    try {
+      const rootNode = el.getRootNode ? el.getRootNode() : document;
+      const doc = el.ownerDocument || document;
+      if (doc !== document) return false; // iframe coords are frame-local
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const pts = [
+        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
+        [rect.left + Math.min(4, rect.width * 0.2), rect.top + Math.min(4, rect.height * 0.2)],
+        [rect.right - Math.min(4, rect.width * 0.2), rect.bottom - Math.min(4, rect.height * 0.2)],
+      ];
+      let tested = 0;
+      for (const [px, py] of pts) {
+        if (px < 0 || py < 0 || px > vw || py > vh) continue;
+        tested++;
+        const hitStack = (rootNode && typeof rootNode.elementsFromPoint === 'function')
+          ? rootNode.elementsFromPoint(px, py)
+          : (document.elementsFromPoint ? document.elementsFromPoint(px, py) : []);
+        if (!hitStack || !hitStack.length) return false;
+        let top = hitStack[0];
+        // Pierce shadow host if ray hits host
+        let guard = 0;
+        while (top && top !== el && top.shadowRoot && typeof top.shadowRoot.elementsFromPoint === 'function' && guard++ < 4) {
+          const inner = top.shadowRoot.elementsFromPoint(px, py);
+          if (!inner || !inner.length || inner[0] === top) break;
+          top = inner[0];
+        }
+        if (top === el || el.contains(top) || (top && top.contains && top.contains(el) && top.tagName !== 'DIALOG')) {
+          return false; // At least one point is unobstructed
+        }
+      }
+      return tested > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
   const clean = (s, maxLen = 60) => {
     if (!s) return '';
-    const t = String(s).replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+    const t = String(s).replace(/[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ue000-\uf8ff]/g, '').replace(/\s+/g, ' ').trim();
     return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
   };
 
@@ -141,7 +225,7 @@ SNAP_JS = r"""
 
   queryAllDeep(document, '[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
 
-  const nodes = queryAllDeep(root, query);
+  const nodes = queryAllDeep(root, query, true);
   const items = [];
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
@@ -169,9 +253,10 @@ SNAP_JS = r"""
   let belowViewport = 0;
   for (const el of nodes) {
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) < 0.05) {
       continue;
     }
+    if (el.getAttribute('aria-hidden') === 'true' || el.closest('[inert]')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
     // Skip offscreen / sr-only skip-links that waste top slots
@@ -181,6 +266,8 @@ SNAP_JS = r"""
     const inView = rect.bottom >= 0 && rect.top <= vh && rect.right >= 0 && rect.left <= vw;
     if (rect.top > vh) belowViewport += 1;
     if (viewportOnly && !inView) continue;
+    // F6-F8 geometric occlusion filter (skip controls buried under modals/overlays)
+    if (!includeAll && inView && isOccluded(el, rect)) continue;
     if (items.length >= limit) continue;
 
     let tag = el.tagName.toLowerCase();
@@ -264,9 +351,38 @@ SNAP_JS = r"""
     shown: items.length,
     items,
     ...(flutterA11yEnabled ? { flutter_a11y_enabled: true } : {}),
+    ...(docsCanvasLines.length ? { docs_canvas_lines: docsCanvasLines } : {}),
     ...(webmcp ? { webmcp: true, webmcp_tools: webmcpTools } : {}),
   };
 }
+"""
+
+CANVAS_HOOK_JS = r"""
+(() => {
+  if (window.__stCanvasHooked) return;
+  window.__stCanvasHooked = true;
+  window.__stCanvasText = [];
+  const proto = typeof CanvasRenderingContext2D !== 'undefined' ? CanvasRenderingContext2D.prototype : null;
+  if (!proto) return;
+  for (const fnName of ['fillText', 'strokeText']) {
+    const orig = proto[fnName];
+    if (typeof orig !== 'function') continue;
+    proto[fnName] = function(text, x, y, maxWidth) {
+      try {
+        const s = String(text || '').trim();
+        if (s && window.__stCanvasText.length < 200) {
+          const m = typeof this.getTransform === 'function' ? this.getTransform() : { e: 0, f: 0 };
+          window.__stCanvasText.push({
+            text: s.slice(0, 80),
+            x: Math.round((Number(x) || 0) + (m.e || 0)),
+            y: Math.round((Number(y) || 0) + (m.f || 0)),
+          });
+        }
+      } catch (_) {}
+      return orig.apply(this, arguments);
+    };
+  }
+})();
 """
 
 TEXT_JS = r"""
@@ -720,15 +836,192 @@ def _item_sig(item: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def estimate_tokens(text: str) -> int:
+    """Script-aware UTF-8 BPE token estimator (replaces inaccurate len(text)//4 on CJK/JSON)."""
+    if not text:
+        return 0
+    latin = 0
+    punct_json = 0
+    cjk_rtl = 0
+    high_cp = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp < 128:
+            if ch in '{}[]:,"\'\\/=<>&|':
+                punct_json += 1
+            else:
+                latin += 1
+        elif (
+            0x2E80 <= cp <= 0x9FFF  # CJK Unified + Radicals
+            or 0xAC00 <= cp <= 0xD7AF  # Hangul
+            or 0x3040 <= cp <= 0x30FF  # Hiragana/Katakana
+            or 0x0600 <= cp <= 0x06FF  # Arabic
+            or 0x0590 <= cp <= 0x05FF  # Hebrew
+        ):
+            cjk_rtl += 1
+        elif cp >= 0xE000:
+            high_cp += 1
+        else:
+            latin += 1
+    est = (latin / 4.6) + (punct_json / 2.8) + (cjk_rtl / 1.35) + (high_cp * 2.0)
+    return max(1, int(round(est)))
+
+
+_TOON_HDR_RE = re.compile(r"^([a-zA-Z0-9_]+)\[(\d+)\]\{([^}]+)\}:$")
+
+
+def _parse_toon_block(block: str) -> tuple[str, list[str], list[dict[str, str]]] | None:
+    lines = [ln for ln in (block or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    m = _TOON_HDR_RE.match(lines[0].strip())
+    if not m:
+        return None
+    name = m.group(1)
+    cols = [c.strip() for c in m.group(3).split(",") if c.strip()]
+    rows: list[dict[str, str]] = []
+    reader = csv.reader(io.StringIO("\n".join(lines[1:])))
+    for raw_row in reader:
+        if not raw_row:
+            continue
+        row = {cols[i]: (raw_row[i] if i < len(raw_row) else "") for i in range(len(cols))}
+        rows.append(row)
+    return name, cols, rows
+
+
+def _canonical_entity_key(row: dict[str, str]) -> str:
+    href = (row.get("href") or "").strip()
+    if href:
+        try:
+            p = urllib.parse.urlparse(href)
+            qs = urllib.parse.parse_qsl(p.query, keep_blank_values=False)
+            clean_qs = [(k, v) for k, v in qs if not k.lower().startswith(("utm_", "fbclid", "gclid", "ref"))]
+            norm = urllib.parse.urlunparse((p.scheme, p.netloc, p.path.rstrip("/"), "", urllib.parse.urlencode(clean_qs), ""))
+            if norm:
+                return f"href:{norm.lower()}"
+        except Exception:
+            pass
+    return f"lbl:{(row.get('label') or '').strip().lower()}"
+
+
+def _collapse_ref_list(refs: list[str]) -> str:
+    if len(refs) <= 6:
+        return ", ".join(refs)
+    return ", ".join(refs[:5]) + f", ... (+{len(refs) - 5} more)"
+
+
+def diff_toon_blocks(prev_blocks: list[str], curr_blocks: list[str]) -> list[str]:
+    """Key-anchored Patience + CopyRect SHIFT TOON structural diff with -removed and 85% MDL fallback."""
+    prev_map: dict[str, tuple[str, list[str], list[dict[str, str]]]] = {}
+    for b in prev_blocks or []:
+        parsed = _parse_toon_block(b)
+        if parsed:
+            prev_map[parsed[0]] = parsed
+
+    out_diffs: list[str] = []
+    seen_names: set[str] = set()
+
+    for block in curr_blocks or []:
+        parsed = _parse_toon_block(block)
+        if not parsed:
+            out_diffs.append(block)
+            continue
+        name, cols, curr_rows = parsed
+        seen_names.add(name)
+        if name not in prev_map:
+            out_diffs.append(block)
+            continue
+        _, _, prev_rows = prev_map[name]
+
+        prev_by_key = {_canonical_entity_key(r): (idx, r) for idx, r in enumerate(prev_rows)}
+        curr_by_key = {_canonical_entity_key(r): (idx, r) for idx, r in enumerate(curr_rows)}
+
+        shifts: list[int] = []
+        changed_patches: list[str] = []
+        added_rows: list[dict[str, str]] = []
+        unchanged = 0
+
+        for c_idx, crow in enumerate(curr_rows):
+            k = _canonical_entity_key(crow)
+            if k not in prev_by_key:
+                added_rows.append(crow)
+                continue
+            p_idx, prow = prev_by_key[k]
+            shifts.append(c_idx - p_idx)
+            diffs_for_row: list[str] = []
+            for col in cols:
+                if col == "ref":
+                    continue
+                if crow.get(col, "") != prow.get(col, ""):
+                    diffs_for_row.append(f"{col}={_toon_escape(crow.get(col, ''))}")
+            if diffs_for_row:
+                changed_patches.append(f"~@{crow.get('ref', '?')}: {', '.join(diffs_for_row)}")
+            else:
+                unchanged += 1
+
+        removed_refs: list[str] = []
+        for k, (_, prow) in prev_by_key.items():
+            if k not in curr_by_key:
+                rref = prow.get("ref", "?")
+                rlbl = prow.get("label", "")
+                removed_refs.append(f"@{rref}" + (f' "{rlbl[:24]}"' if rlbl else ""))
+
+        # Nothing changed at all in this TOON table -> omit completely!
+        if not added_rows and not changed_patches and not removed_refs:
+            continue
+
+        # Compute dominant CopyRect index shift
+        shift_str = ""
+        if shifts:
+            mode_shift, mode_cnt = collections.Counter(shifts).most_common(1)[0]
+            if mode_shift != 0 and mode_cnt >= 2:
+                sign = "+" if mode_shift > 0 else ""
+                shift_str = f" SHIFT {sign}{mode_shift} ({mode_cnt} rows)"
+
+        lines = [f"TOON_DIFF {name} (total={len(curr_rows)}, unchanged={unchanged}){shift_str}"]
+        if removed_refs:
+            lines.append(f"-removed: {_collapse_ref_list(removed_refs)}")
+        lines.extend(changed_patches)
+        if added_rows:
+            lines.append(f"+{name}[{len(added_rows)}]{{{','.join(cols)}}}:")
+            for ar in added_rows:
+                lines.append(",".join(_toon_escape(ar.get(c, "")) for c in cols))
+        diff_text = "\n".join(lines)
+
+        # 85% MDL auto-fallback: if pagination replaced the table, emit clean full TOON block
+        if len(diff_text) >= int(0.85 * len(block)):
+            out_diffs.append(block)
+        else:
+            out_diffs.append(diff_text)
+
+    # Report entirely removed TOON groups
+    for pname, (_, _, prows) in prev_map.items():
+        if pname not in seen_names:
+            out_diffs.append(f"TOON_DIFF {pname} (total=0, unchanged=0)\n-removed: all {len(prows)} rows")
+
+    return out_diffs
+
+
 def compute_snap_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str, Any]:
-    """Return only added/changed items compared to the previous snap on the same URL."""
+    """Return added/changed items, explicit -removed items, and key-anchored TOON diffs."""
     if not prev or prev.get("url") != curr.get("url"):
         return {**curr, "diff": False}
 
-    prev_sigs = {_item_sig(it) for it in prev.get("items", [])}
-    changed = [it for it in curr.get("items", []) if _item_sig(it) not in prev_sigs]
-    unchanged = len(curr.get("items", [])) - len(changed)
-    out = {
+    prev_items = prev.get("items", [])
+    curr_items = curr.get("items", [])
+    prev_sigs = {_item_sig(it) for it in prev_items}
+    curr_sigs = {_item_sig(it) for it in curr_items}
+
+    changed = [it for it in curr_items if _item_sig(it) not in prev_sigs]
+    removed = [
+        {"ref": it.get("ref"), "tag": it.get("tag"), "label": it.get("label", "")}
+        for it in prev_items
+        if _item_sig(it) not in curr_sigs
+    ]
+    unchanged = len(curr_items) - len(changed)
+    toon_diffs = diff_toon_blocks(prev.get("toon_blocks") or [], curr.get("toon_blocks") or [])
+
+    out: dict[str, Any] = {
         "ok": curr.get("ok", True),
         "diff": True,
         "url": curr.get("url", ""),
@@ -738,8 +1031,14 @@ def compute_snap_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict
         "unchanged": unchanged,
         "items": changed,
     }
+    if removed:
+        out["removed"] = removed
+    if toon_diffs:
+        out["toon_diffs"] = toon_diffs
     if curr.get("seq") is not None:
         out["seq"] = curr["seq"]
+    if curr.get("snap_id"):
+        out["snap_id"] = curr["snap_id"]
     if prev.get("seq") is not None:
         out["base_seq"] = prev["seq"]
     if curr.get("below_viewport"):
@@ -853,13 +1152,67 @@ def snap_fingerprint(snap: dict[str, Any]) -> int:
 
 
 class SnapRingBuffer:
-    """Quake-III style 32-slot acknowledged snapshot ring buffer + SimHash loop breaker."""
+    """Quake-III style 32-slot acknowledged snapshot ring buffer + SimHash loop breaker + optional SQLite WAL."""
 
-    def __init__(self, maxlen: int = 32) -> None:
+    def __init__(self, maxlen: int = 32, db_path: Path | None = None) -> None:
         self._maxlen = maxlen
+        self._db_path = Path(db_path) if db_path else None
         self._seq: dict[str, int] = {}
         self._ring: dict[str, collections.deque[tuple[int, dict[str, Any], int]]] = {}
         self._action_hashes: dict[str, collections.deque[int]] = {}
+        if self._db_path is not None:
+            self._init_wal()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self._db_path is not None
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        return conn
+
+    def _init_wal(self) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS snap_ring (
+                        tab_key TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        simhash TEXT NOT NULL,
+                        snap_json TEXT NOT NULL,
+                        PRIMARY KEY (tab_key, seq)
+                    )
+                    """
+                )
+                rows = conn.execute(
+                    "SELECT tab_key, seq, simhash, snap_json FROM snap_ring ORDER BY tab_key, seq ASC"
+                ).fetchall()
+                for tab_key, seq, sh_hex, snap_json in rows:
+                    try:
+                        snap = json.loads(snap_json)
+                        fp = int(sh_hex, 16)
+                        ring = self._ring.setdefault(tab_key, collections.deque(maxlen=self._maxlen))
+                        ring.append((int(seq), snap, fp))
+                        self._seq[tab_key] = max(self._seq.get(tab_key, 0), int(seq))
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+    def _persist_slot(self, tab_key: str, seq: int, snap: dict[str, Any], fp: int) -> None:
+        if self._db_path is None:
+            return
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO snap_ring (tab_key, seq, simhash, snap_json) VALUES (?, ?, ?, ?)",
+                    (tab_key, seq, f"{fp:016x}", json.dumps(snap, ensure_ascii=False, separators=(",", ":"))),
+                )
+                min_keep = max(0, seq - self._maxlen)
+                conn.execute("DELETE FROM snap_ring WHERE tab_key = ? AND seq <= ?", (tab_key, min_keep))
+        except Exception:
+            pass
 
     def record(self, tab_key: str, snap: dict[str, Any], *, is_action: bool = False) -> tuple[int, str | None]:
         seq = self._seq.get(tab_key, 0) + 1
@@ -867,9 +1220,12 @@ class SnapRingBuffer:
         snap["seq"] = seq
         fp = snap_fingerprint(snap)
         snap["simhash"] = f"{fp:016x}"
+        sid_src = f"{snap.get('url', '')}|{snap.get('title', '')}|{fp:016x}|{seq}".encode("utf-8")
+        snap["snap_id"] = "s" + hashlib.blake2b(sid_src, digest_size=4).hexdigest()
 
         ring = self._ring.setdefault(tab_key, collections.deque(maxlen=self._maxlen))
         ring.append((seq, snap, fp))
+        self._persist_slot(tab_key, seq, snap, fp)
 
         warning: str | None = None
         if is_action:
@@ -894,6 +1250,20 @@ class SnapRingBuffer:
         if not ring or len(ring) < 2:
             return None
         return ring[-2][1]
+
+    def get_latest(self, tab_key: str) -> dict[str, Any] | None:
+        ring = self._ring.get(tab_key)
+        if not ring:
+            return None
+        return ring[-1][1]
+
+    def get_latest_snap_id(self, tab_key: str) -> str | None:
+        latest = self.get_latest(tab_key)
+        return str(latest["snap_id"]) if latest and latest.get("snap_id") else None
+
+    def get_latest_url(self, tab_key: str) -> str:
+        latest = self.get_latest(tab_key)
+        return str(latest.get("url") or "") if latest else ""
 
     def diff_from(self, tab_key: str, curr: dict[str, Any], *, since_seq: int | None = None) -> dict[str, Any]:
         if since_seq is not None:

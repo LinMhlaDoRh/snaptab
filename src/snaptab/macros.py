@@ -83,3 +83,90 @@ def _sub_obj(obj: Any, variables: dict[str, str]) -> Any:
 
 def render_macro_steps(steps: list[dict[str, Any]], variables: dict[str, str]) -> list[dict[str, Any]]:
     return _sub_obj(steps, variables)
+
+
+def run_macro_trace_jit(
+    steps: list[dict[str, Any]],
+    dispatch_fn: Any,
+    *,
+    current_url_fn: Any = None,
+) -> dict[str, Any]:
+    """Trace-JIT multi-step macro runner with 4-shape PIC replay, deterministic self-healing, and post-condition guards."""
+    from snaptab.action_cache import bump_hit, extract_durable_selectors, find_self_heal_candidate, lookup_action
+
+    completed = 0
+    heals = 0
+    pic_hits = 0
+    last_res: dict[str, Any] = {"ok": True}
+
+    for idx, raw_step in enumerate(steps):
+        step = dict(raw_step)
+        op = str(step.get("op") or "")
+        intent = str(step.get("intent") or "").strip()
+        guard = step.get("assert")
+        step_params = {k: v for k, v in step.items() if k not in ("op", "intent", "assert")}
+
+        if intent and op in ("click", "fill", "type", "select"):
+            cur_url = str(current_url_fn() if current_url_fn else step_params.get("url") or "")
+            cached = lookup_action(cur_url, intent)
+            acted = False
+            if cached:
+                for sel in cached.get("selectors") or []:
+                    try_p = {**step_params, "target": sel, "timeout": int(step_params.get("timeout", 2500))}
+                    res = dispatch_fn(op, try_p)
+                    if res.get("ok"):
+                        bump_hit(cur_url, intent)
+                        pic_hits += 1
+                        last_res = res
+                        acted = True
+                        break
+                if not acted:
+                    # Deterministic Trace-JIT side-exit self-heal via live snap
+                    snap_res = dispatch_fn("snap", {"limit": 80, "all": True})
+                    cand = find_self_heal_candidate(cached, snap_res.get("items") or []) if snap_res.get("ok") else None
+                    if cand:
+                        heal_p = {**step_params, "ref": cand["ref"]}
+                        res = dispatch_fn(op, heal_p)
+                        if res.get("ok"):
+                            new_sels = extract_durable_selectors(cand, fallback_target=f"text={cand.get('label', '')}")
+                            if new_sels:
+                                bump_hit(cur_url, intent, healed=True, new_selectors=new_sels, new_meta=cand)
+                            heals += 1
+                            last_res = res
+                            acted = True
+            if not acted:
+                if "target" in step_params or "ref" in step_params:
+                    last_res = dispatch_fn(op, step_params)
+                else:
+                    return {
+                        "ok": False,
+                        "failed_step": idx,
+                        "step": step,
+                        "error": f"Trace-JIT step {idx} ('{intent}') missed PIC cache and self-heal",
+                    }
+        else:
+            last_res = dispatch_fn(op, step_params)
+
+        if not last_res.get("ok"):
+            return {"ok": False, "failed_step": idx, "step": step, **last_res}
+
+        # Guarded post-condition assertion (eventually() polling)
+        if isinstance(guard, dict) and guard:
+            g_res = dispatch_fn("assert", guard)
+            if not g_res.get("ok"):
+                return {
+                    "ok": False,
+                    "failed_step": idx,
+                    "guard_failed": True,
+                    "step": step,
+                    **g_res,
+                }
+        completed += 1
+
+    return {
+        "ok": True,
+        "steps_completed": completed,
+        "pic_hits": pic_hits,
+        "heals": heals,
+        "last": last_res,
+    }

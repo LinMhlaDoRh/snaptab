@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,129 @@ from snaptab.dom import collapse_repeated_items, compute_snap_diff
 
 DESKTOP_REFS_PATH = STATE_DIR / "desktop_refs.json"
 DESKTOP_SNAPS_PATH = STATE_DIR / "desktop_snaps.json"
+UIA_WORKER_SRC_DIR = Path(__file__).resolve().parent / "uia_worker"
+UIA_WORKER_BIN_DIR = STATE_DIR / "uia-worker"
+UIA_WORKER_EXE = UIA_WORKER_BIN_DIR / "SnapTabUiaWorker.exe"
+
+
+class PersistentUiaWorker:
+    """Persistent .NET 10 Windows UIA worker eliminating ~1,450 ms PowerShell CLR cold starts."""
+
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self._build_attempted = False
+
+    def _ensure_binary(self) -> Path | None:
+        if os.name != "nt" or os.environ.get("SNAPTAB_UIA_WORKER", "").lower() == "ps":
+            return None
+        csproj = UIA_WORKER_SRC_DIR / "SnapTabUiaWorker.csproj"
+        src_cs = UIA_WORKER_SRC_DIR / "Program.cs"
+        needs_build = not UIA_WORKER_EXE.is_file()
+        if not needs_build and src_cs.is_file():
+            try:
+                if src_cs.stat().st_mtime > UIA_WORKER_EXE.stat().st_mtime:
+                    needs_build = True
+            except OSError:
+                pass
+        if needs_build and not self._build_attempted:
+            self._build_attempted = True
+            dotnet = shutil.which("dotnet")
+            if dotnet and csproj.is_file():
+                UIA_WORKER_BIN_DIR.mkdir(parents=True, exist_ok=True)
+                obj_dir = STATE_DIR / "uia-worker-obj"
+                obj_dir.mkdir(parents=True, exist_ok=True)
+                obj_prop = str(obj_dir) + os.sep
+                try:
+                    proc = subprocess.run(
+                        [
+                            dotnet,
+                            "build",
+                            str(csproj),
+                            "-c",
+                            "Release",
+                            "-o",
+                            str(UIA_WORKER_BIN_DIR),
+                            f"-p:BaseIntermediateOutputPath={obj_prop}",
+                            f"-p:MSBuildProjectExtensionsPath={obj_prop}",
+                            "--nologo",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if proc.returncode != 0:
+                        return None
+                except Exception:
+                    return None
+        return UIA_WORKER_EXE if UIA_WORKER_EXE.is_file() else None
+
+    def _start_locked(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        exe = self._ensure_binary()
+        if not exe:
+            return False
+        creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        try:
+            self._proc = subprocess.Popen(
+                [str(exe)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creationflags,
+            )
+            assert self._proc.stdout is not None
+            ready_line = self._proc.stdout.readline()
+            if not ready_line:
+                self.close()
+                return False
+            ready = json.loads(ready_line)
+            return bool(ready.get("ready"))
+        except Exception:
+            self.close()
+            return False
+
+    def call(self, op: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Send one JSON-line request to the warm .NET UIA worker. Returns None if unavailable."""
+        with self._lock:
+            for attempt in range(2):
+                if not self._start_locked():
+                    return None
+                assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                try:
+                    req = json.dumps({"op": op, "params": params or {}}, ensure_ascii=False)
+                    self._proc.stdin.write(req + "\n")
+                    self._proc.stdin.flush()
+                    line = self._proc.stdout.readline()
+                    if not line:
+                        self.close()
+                        continue
+                    return json.loads(line)
+                except Exception:
+                    self.close()
+                    if attempt == 1:
+                        return None
+            return None
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin and proc.poll() is None:
+                    proc.stdin.write('{"op":"quit"}\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
 
 COMMON_CLI_TOOLS = [
     ("git", "Version control"),
@@ -436,16 +560,109 @@ def _to_sendkeys(keys: str) -> str:
     return f"{prefix}({key_out})" if len(key_out) == 1 and prefix else f"{prefix}{key_out}"
 
 
-class DesktopController:
+class PlatformAdapter:
+    """Normalized cross-platform desktop accessibility adapter trait (Windows UIA / macOS AX / Linux AT-SPI2)."""
+
+    platform_name: str = "unknown"
+
+    def check_permissions(self) -> dict[str, Any]:
+        return {"ok": True, "platform": self.platform_name}
+
+    def execute(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class MacOsAxAdapter(PlatformAdapter):
+    """macOS AXUIElement adapter with explicit TCC Accessibility probe (prevents silent CGEventPost drops)."""
+
+    platform_name = "darwin"
+
+    def check_permissions(self) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", 'tell application "System Events" to get name of first process whose frontmost is true'],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "code": "accessibility_permission_denied",
+                    "platform": "darwin",
+                    "error": "macOS TCC Accessibility permission denied. Grant Accessibility access in System Settings > Privacy & Security > Accessibility.",
+                }
+            return {"ok": True, "platform": "darwin", "frontmost": proc.stdout.strip()}
+        except Exception as exc:
+            return {"ok": False, "code": "accessibility_permission_denied", "platform": "darwin", "error": str(exc)}
+
+    def execute(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
+        if op == "ping":
+            return {"ok": True, "desktop": True, "platform": "darwin"}
+        perm = self.check_permissions()
+        if not perm.get("ok"):
+            return perm
+        return {"ok": False, "platform": "darwin", "error": f"macOS AX op '{op}' requires macOS host runtime."}
+
+
+class LinuxAtSpiAdapter(PlatformAdapter):
+    """Linux AT-SPI2 / Wayland RemoteDesktop portal adapter."""
+
+    platform_name = "linux"
+
+    def check_permissions(self) -> dict[str, Any]:
+        has_dbus = bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+        if not has_dbus:
+            return {
+                "ok": False,
+                "code": "atspi_bus_unavailable",
+                "platform": "linux",
+                "error": "Linux D-Bus session bus (org.a11y.atspi) is not available.",
+            }
+        return {"ok": True, "platform": "linux", "wayland": bool(os.environ.get("WAYLAND_DISPLAY"))}
+
+    def execute(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
+        if op == "ping":
+            return {"ok": True, "desktop": True, "platform": "linux"}
+        perm = self.check_permissions()
+        if not perm.get("ok"):
+            return perm
+        return {"ok": False, "platform": "linux", "error": f"Linux AT-SPI2 op '{op}' requires Linux desktop session."}
+
+
+def get_platform_adapter() -> PlatformAdapter:
+    if os.name == "nt":
+        return DesktopController()
+    if sys.platform == "darwin":
+        return MacOsAxAdapter()
+    return LinuxAtSpiAdapter()
+
+
+class DesktopController(PlatformAdapter):
     """Stateful Windows UIA desktop controller with `[ref]` caching and `--diff`."""
+
+    platform_name = "nt"
 
     def __init__(self) -> None:
         self._last_snaps: dict[str, dict[str, Any]] = _load_snaps()
         self._refs: dict[str, Any] = _load_refs()
+        self._worker = PersistentUiaWorker()
+
+    def close(self) -> None:
+        self._worker.close()
 
     def execute(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
         if op == "ping":
             return {"ok": True, "desktop": True, "platform": os.name}
+
+        if op == "clipboard_secret":
+            res = self._worker.call("clipboard_secret", {"text": str(params.get("text") or "")})
+            if res is not None:
+                return res
+            return {"ok": False, "error": "Persistent .NET UIA worker unavailable for privacy-flagged clipboard write"}
 
         if op == "installed":
             return discover_installed_apps(
@@ -454,6 +671,10 @@ class DesktopController:
             )
 
         if op == "windows":
+            w_res = self._worker.call("windows", {"include_hidden": True})
+            if w_res is not None and w_res.get("ok"):
+                wins = w_res.get("windows") or []
+                return {"ok": True, "count": len(wins), "windows": wins, "worker": "dotnet-uia"}
             script = r"""
 $wins = [SnapTabWin32]::FindWindows($true)
 $list = @()
@@ -585,7 +806,12 @@ if ($q) {{
         match_q = str(params.get("match") or "").strip().lower()
         want_diff = bool(params.get("diff"))
 
-        script = rf"""
+        res = self._worker.call(
+            "snap",
+            {"window": window_q, "limit": limit, "only": only, "match": match_q},
+        )
+        if res is None:
+            script = rf"""
 $q = {json.dumps(window_q)}.ToLower()
 $limit = {limit}
 $only = {json.dumps(only)}
@@ -744,7 +970,7 @@ $sw.Stop()
     items = $items
 }} | ConvertTo-Json -Depth 5 -Compress
 """
-        res = _run_ps_json(script, timeout=25.0)
+            res = _run_ps_json(script, timeout=25.0)
         if not res.get("ok"):
             return res
 
@@ -793,6 +1019,23 @@ $sw.Stop()
         want_ct = (ref_item.get("control_type") or "") if ref_item else ""
         cx = int(ref_item.get("cx", 0)) if ref_item else 0
         cy = int(ref_item.get("cy", 0)) if ref_item else 0
+
+        w_res = self._worker.call(
+            "interact",
+            {
+                "action": action,
+                "window": win_q,
+                "want_name": want_name,
+                "want_aid": want_aid,
+                "want_ct": want_ct,
+                "cx": cx,
+                "cy": cy,
+                "text": text,
+                "submit": submit,
+            },
+        )
+        if w_res is not None:
+            return w_res
 
         script = rf"""
 $q = {json.dumps(win_q)}.ToLower()
@@ -978,6 +1221,7 @@ def run_desktop_daemon(port: int = DEFAULT_DESKTOP_PORT) -> None:
             server.handle_request()
     finally:
         server.server_close()
+        controller.close()
 
 
 def main() -> None:

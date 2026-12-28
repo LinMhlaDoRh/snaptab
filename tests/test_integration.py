@@ -90,8 +90,8 @@ def test_bridge_live_http_csrf_rejection_and_ws_roundtrip() -> None:
                 assert st2 == 403
                 assert body2["ok"] is False
 
-                # 3. Web-origin and sandboxed-iframe (Origin: null) WebSocket connections must be rejected (CSWSH protection)
-                for bad_origin in ("https://evil.example", "null", "file://"):
+                # 3. Web-origin, sandboxed-iframe (Origin: null), file://, and unpinned extension IDs must be rejected (CSWSH + pinning)
+                for bad_origin in ("https://evil.example", "null", "file://", "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"):
                     with pytest.raises(websockets.exceptions.ConnectionClosed) as exc_info:
                         async with websockets.connect(
                             f"ws://127.0.0.1:{ws_port}",
@@ -100,13 +100,15 @@ def test_bridge_live_http_csrf_rejection_and_ws_roundtrip() -> None:
                             await asyncio.wait_for(bad_ws.recv(), timeout=3)
                     assert exc_info.value.rcvd is not None and exc_info.value.rcvd.code == 1008
 
-                # 4. Authenticated HTTP + real WS extension client round-trip (with chrome-extension:// Origin)
+                # 4. Authenticated HTTP + real WS extension client round-trip (with pinned chrome-extension:// Origin)
+                from snaptab.config import PINNED_EXTENSION_ID
+
                 async def _ext_client() -> None:
                     async with websockets.connect(
                         f"ws://127.0.0.1:{ws_port}",
-                        additional_headers={"Origin": "chrome-extension://snaptabtest"},
+                        additional_headers={"Origin": f"chrome-extension://{PINNED_EXTENSION_ID}"},
                     ) as ws:
-                        await ws.send(json.dumps({"type": "hello", "browser": "chrome"}))
+                        await ws.send(json.dumps({"type": "hello", "browser": "chrome", "token": get_auth_token()}))
                         raw = await asyncio.wait_for(ws.recv(), timeout=5)
                         msg = json.loads(raw)
                         await ws.send(json.dumps({"id": msg["id"], "ok": True, "echo": msg["op"]}))

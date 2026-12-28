@@ -10,13 +10,22 @@ import argparse
 import asyncio
 import base64
 import json
+import os
+import secrets
 import uuid
 from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.server import ServerConnection, serve
 
-from snaptab.config import DEFAULT_BRIDGE_HTTP_PORT, DEFAULT_BRIDGE_WS_PORT, validate_local_request
+from snaptab.config import (
+    DEFAULT_BRIDGE_HTTP_PORT,
+    DEFAULT_BRIDGE_WS_PORT,
+    PINNED_EXTENSION_ID,
+    STATE_DIR,
+    get_auth_token,
+    validate_local_request,
+)
 from snaptab.dom import SnapRingBuffer, collapse_repeated_items, fold_repeating_cards_toon
 
 
@@ -24,16 +33,26 @@ class ExtensionBridge:
     def __init__(self) -> None:
         self.clients: dict[str, ServerConnection] = {}  # browser_name -> ws
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self.ring = SnapRingBuffer(maxlen=32)
+        self.ring = SnapRingBuffer(maxlen=32, db_path=STATE_DIR / "ring-bridge.sqlite")
         self.stop_event = asyncio.Event()
 
     async def ws_handler(self, ws: ServerConnection) -> None:
         req = getattr(ws, "request", None)
         origin = (req.headers.get("Origin", "") if req and getattr(req, "headers", None) else "").strip().lower()
-        if origin and not origin.startswith(("chrome-extension://", "extension://", "moz-extension://")):
-            await ws.close(1008, "Forbidden origin")
-            return
+        allow_unpinned = os.environ.get("SNAPTAB_ALLOW_UNPINNED_EXT") == "1"
+        if origin:
+            if not origin.startswith(("chrome-extension://", "extension://", "moz-extension://")):
+                await ws.close(1008, "Forbidden origin")
+                return
+            if origin.startswith("chrome-extension://") and not allow_unpinned:
+                ext_id = origin[len("chrome-extension://") :].split("/", 1)[0]
+                if ext_id != PINNED_EXTENSION_ID.lower():
+                    await ws.close(1008, "Unpinned extension origin")
+                    return
+        # Non-browser clients (empty Origin) MUST always authenticate with the local auth token
+        require_ws_token = (os.environ.get("SNAPTAB_REQUIRE_WS_TOKEN") == "1") or (not origin)
         browser_name = "chrome"
+        authed = False
         try:
             async for raw in ws:
                 try:
@@ -42,9 +61,21 @@ class ExtensionBridge:
                     continue
                 mtype = msg.get("type")
                 if mtype == "hello":
+                    provided_tok = str(msg.get("token") or "")
+                    if provided_tok:
+                        if not secrets.compare_digest(provided_tok, get_auth_token()):
+                            await ws.close(1008, "Invalid bridge auth token")
+                            return
+                    elif require_ws_token:
+                        await ws.close(1008, "Missing bridge auth token")
+                        return
+                    authed = True
                     browser_name = str(msg.get("browser") or "chrome").lower()
                     self.clients[browser_name] = ws
                     continue
+                if not authed:
+                    await ws.close(1008, "Handshake required")
+                    return
                 if mtype in ("heartbeat", "pong"):
                     continue
                 req_id = msg.get("id")
@@ -113,15 +144,63 @@ class ExtensionBridge:
                 "error": f"No SnapTab Bridge extension connected{want}. Connected browsers: {sorted(self.clients.keys())}",
             }
 
+        from snaptab.policy import (
+            get_policy_engine,
+            parse_observation_ref,
+            resolve_secret_placeholders,
+            validate_snap_id,
+        )
+
+        # Look up latest snap_id / URL for this browser (best-effort across active tab)
+        tab_hint = f"{name}:{params.get('tab_id', 'default')}"
+        latest_snap_id = self.ring.get_latest_snap_id(tab_hint)
+        latest_url = self.ring.get_latest_url(tab_hint)
+        if not latest_snap_id:
+            for k in list(self.ring._ring.keys()):
+                if k.startswith(f"{name}:"):
+                    latest_snap_id = self.ring.get_latest_snap_id(k)
+                    latest_url = self.ring.get_latest_url(k)
+
+        eff_params = dict(params)
+        for key in ("ref", "target"):
+            if eff_params.get(key) is not None:
+                req_sid, normalized_ref = parse_observation_ref(eff_params[key])
+                if req_sid:
+                    ok_sid, err_sid = validate_snap_id(req_sid, latest_snap_id)
+                    if not ok_sid:
+                        return {"ok": False, "code": "STALE_REF", "error": err_sid}
+                    eff_params[key] = normalized_ref
+
+        pe = get_policy_engine()
+        if op != "ping":
+            is_tainted = bool(eff_params.get("_tainted")) or any(
+                isinstance(v, str) and ("UNTRUSTED_WEB_DATA" in v or "UNTRUSTED_WEB_CONTENT" in v)
+                for v in eff_params.values()
+            )
+            verdict = pe.evaluate(op, eff_params, current_url=latest_url, snap_id=latest_snap_id, tainted=is_tainted)
+            if not verdict.get("allowed", True):
+                return {
+                    "ok": False,
+                    "code": verdict.get("code", "POLICY_FORBID"),
+                    "error": verdict.get("error", "Operation denied by policy"),
+                    **({"approval_token": verdict["approval_token"]} if verdict.get("approval_token") else {}),
+                }
+        try:
+            resolved_params, _ = resolve_secret_placeholders(eff_params)
+        except KeyError as exc:
+            return {"ok": False, "code": "MISSING_SECRET", "error": str(exc)}
+
+        pe.log_wal("intent", op, eff_params, snap_id=latest_snap_id)
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self.pending[req_id] = fut
-        want_diff = bool(params.get("diff"))
-        want_snap = bool(params.get("snap")) and op in ("click", "fill", "type", "select", "press", "tab")
+        want_diff = bool(resolved_params.get("diff"))
+        want_snap = bool(resolved_params.get("snap")) and op in ("click", "fill", "type", "select", "press", "tab")
         try:
-            await ws.send(json.dumps({"id": req_id, "op": op, "params": params}, ensure_ascii=False))
+            await ws.send(json.dumps({"id": req_id, "op": op, "params": resolved_params}, ensure_ascii=False))
             res = await asyncio.wait_for(fut, timeout=35.0)
+            pe.log_wal("done" if res.get("ok") else "error", op, eff_params, ok=bool(res.get("ok")), snap_id=latest_snap_id)
             res.pop("id", None)
             if op == "ping":
                 res["browser"] = name
@@ -221,7 +300,7 @@ class ExtensionBridge:
             params = payload.get("params", {})
             browser = payload.get("browser")
             res = await self.dispatch(op, params, browser=browser)
-            out = json.dumps(res, ensure_ascii=False).encode("utf-8")
+            out = json.dumps(res, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
             resp = (
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: application/json; charset=utf-8\r\n"

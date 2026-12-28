@@ -117,12 +117,14 @@ def test_bridge_run_dispatches_each_step() -> None:
         seen_ops: list[str] = []
 
         async with websockets.serve(bridge.ws_handler, "127.0.0.1", ws_port):
+            from snaptab.config import PINNED_EXTENSION_ID, get_auth_token
+
             async def _ext_client() -> None:
                 async with websockets.connect(
                     f"ws://127.0.0.1:{ws_port}",
-                    additional_headers={"Origin": "chrome-extension://snaptabtest"},
+                    additional_headers={"Origin": f"chrome-extension://{PINNED_EXTENSION_ID}"},
                 ) as ws:
-                    await ws.send(json.dumps({"type": "hello", "browser": "chrome"}))
+                    await ws.send(json.dumps({"type": "hello", "browser": "chrome", "token": get_auth_token()}))
                     for _ in range(2):
                         raw = await asyncio.wait_for(ws.recv(), timeout=5)
                         msg = json.loads(raw)

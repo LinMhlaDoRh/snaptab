@@ -15,10 +15,76 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from snaptab.bloom import BloomFilter
 from snaptab.config import STATE_DIR
 
 ACTION_CACHE_PATH = STATE_DIR / "action_cache.json"
 MAX_ACTION_ENTRIES = 100
+MAX_PIC_SHAPES = 4
+
+_BLOOM: BloomFilter | None = None
+_BLOOM_MTIME: float = -1.0
+_BLOOM_PATH: Path | None = None
+
+
+def _rebuild_bloom_if_needed(store: dict[str, dict[str, Any]] | None = None) -> BloomFilter:
+    global _BLOOM, _BLOOM_MTIME, _BLOOM_PATH
+    p = ACTION_CACHE_PATH
+    mtime = p.stat().st_mtime if p.is_file() else -1.0
+    if _BLOOM is not None and _BLOOM_PATH == p and _BLOOM_MTIME == mtime and store is None:
+        return _BLOOM
+    data = store if store is not None else _load_store()
+    bf = BloomFilter(expected_items=10_000, fp_rate=0.001)
+    for k, entry in data.items():
+        bf.add(k)
+        netloc = str(entry.get("url_pattern", "")).split("/", 1)[0]
+        intent = str(entry.get("intent", ""))
+        if netloc and intent:
+            bf.add(f"host:{netloc}::{intent}")
+    _BLOOM = bf
+    _BLOOM_MTIME = mtime
+    _BLOOM_PATH = p
+    return bf
+
+
+def _merge_pic_shapes(
+    existing_shapes: list[dict[str, Any]],
+    new_selectors: list[str],
+    new_meta: dict[str, Any],
+    now: float,
+    *,
+    bump: int = 1,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Maintain up to MAX_PIC_SHAPES=4 verified selector shapes (Self-VM PIC) to absorb A/B variants."""
+    shapes = [dict(s) for s in existing_shapes if isinstance(s, dict) and s.get("selectors")]
+    sig = tuple(new_selectors[:3])
+    matched = False
+    for sh in shapes:
+        if tuple((sh.get("selectors") or [])[:3]) == sig:
+            sh["hits"] = int(sh.get("hits", 0)) + bump
+            sh["last_used_ts"] = now
+            if new_meta:
+                sh["meta"] = {k: v for k, v in new_meta.items() if v and k != "is_password"}
+            matched = True
+            break
+    if not matched:
+        shapes.append({
+            "selectors": list(new_selectors),
+            "meta": {k: v for k, v in new_meta.items() if v and k != "is_password"},
+            "hits": bump,
+            "last_used_ts": now,
+        })
+    # Rank by hits desc, then recency desc; evict least-used shape beyond 4
+    shapes.sort(key=lambda s: (int(s.get("hits", 0)), float(s.get("last_used_ts", 0.0))), reverse=True)
+    shapes = shapes[:MAX_PIC_SHAPES]
+
+    # Flatten union of selectors in PIC priority order so replay tries Shape 1 -> 2 -> 3 -> 4
+    merged_sels: list[str] = []
+    for sh in shapes:
+        for sel in sh.get("selectors") or []:
+            if sel and sel not in merged_sels:
+                merged_sels.append(sel)
+    return shapes, merged_sels
 
 _NUM_SEG_RE = re.compile(r"^\d+$")
 _HEX_SEG_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
@@ -82,6 +148,7 @@ def _save_store(store: dict[str, dict[str, Any]]) -> None:
         ordered = sorted(store.items(), key=lambda kv: kv[1].get("last_used_ts", 0), reverse=True)
         store = dict(ordered[:MAX_ACTION_ENTRIES])
     ACTION_CACHE_PATH.write_text(json.dumps(store, indent=2, ensure_ascii=False), encoding="utf-8")
+    _rebuild_bloom_if_needed(store)
 
 
 def extract_durable_selectors(meta: dict[str, Any] | None, fallback_target: str = "") -> list[str]:
@@ -159,11 +226,17 @@ def record_action(
     if (meta or {}).get("is_password"):
         safe_params.pop("text", None)
 
+    prev_shapes = list(prev.get("shapes") or [])
+    if not prev_shapes and prev.get("selectors"):
+        prev_shapes = [{"selectors": list(prev["selectors"]), "meta": dict(prev.get("meta") or {}), "hits": int(prev.get("hits", 1)), "last_used_ts": float(prev.get("last_used_ts", now))}]
+    shapes, merged_sels = _merge_pic_shapes(prev_shapes, clean_sels, meta or {}, now, bump=1)
+
     entry: dict[str, Any] = {
         "url_pattern": normalize_url_pattern(url),
         "intent": normalize_intent(intent),
         "op": op,
-        "selectors": clean_sels,
+        "selectors": merged_sels,
+        "shapes": shapes,
         "meta": {k: v for k, v in (meta or {}).items() if v and k != "is_password"},
         "params": safe_params,
         "hits": int(prev.get("hits", 0)),
@@ -177,13 +250,21 @@ def record_action(
 
 
 def lookup_action(url: str, intent: str) -> dict[str, Any] | None:
+    if not ACTION_CACHE_PATH.is_file():
+        return None
+    exact_key = _cache_key(url, intent)
+    norm_intent = normalize_intent(intent)
+    netloc = _normalized_netloc(url)
+    host_key = f"host:{netloc}::{norm_intent}" if netloc else ""
+    bf = _rebuild_bloom_if_needed()
+    if exact_key not in bf and (not host_key or host_key not in bf):
+        return None  # O(1) Bloom miss: skip JSON parse / disk I/O
+
     store = _load_store()
-    exact = store.get(_cache_key(url, intent))
+    exact = store.get(exact_key)
     if exact:
         return exact
     # Fallback: same netloc (host[:port]) + same intent (never collides across ports)
-    norm_intent = normalize_intent(intent)
-    netloc = _normalized_netloc(url)
     if netloc:
         for entry in store.values():
             if entry.get("intent") == norm_intent and str(entry.get("url_pattern", "")).split("/", 1)[0] == netloc:
@@ -205,12 +286,18 @@ def bump_hit(url: str, intent: str, *, healed: bool = False, new_selectors: list
                 break
     if not entry:
         return
+    now = time.time()
     entry["hits"] = int(entry.get("hits", 0)) + 1
-    entry["last_used_ts"] = time.time()
+    entry["last_used_ts"] = now
     if healed:
         entry["heals"] = int(entry.get("heals", 0)) + 1
     if new_selectors:
-        entry["selectors"] = new_selectors
+        prev_shapes = list(entry.get("shapes") or [])
+        if not prev_shapes and entry.get("selectors"):
+            prev_shapes = [{"selectors": list(entry["selectors"]), "meta": dict(entry.get("meta") or {}), "hits": max(1, int(entry.get("hits", 1)) - 1), "last_used_ts": now}]
+        shapes, merged_sels = _merge_pic_shapes(prev_shapes, new_selectors, new_meta or entry.get("meta") or {}, now, bump=1)
+        entry["shapes"] = shapes
+        entry["selectors"] = merged_sels
     if new_meta:
         entry["meta"] = {k: v for k, v in new_meta.items() if v and k != "is_password"}
     store[key] = entry
@@ -296,6 +383,7 @@ def clear_cached_actions(intent: str | None = None) -> int:
         count = len(store)
         if ACTION_CACHE_PATH.is_file():
             ACTION_CACHE_PATH.unlink()
+        _rebuild_bloom_if_needed({})
         return count
     norm = normalize_intent(intent)
     keep = {k: v for k, v in store.items() if v.get("intent") != norm}

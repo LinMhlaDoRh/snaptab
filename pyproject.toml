@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "snaptab"
-version = "0.7.1"
+version = "1.0.0"
 description = "Near-zero-token unified browser, web/platform, and Windows UIA desktop app CLI for AI agents — zero CDP prompts, zero screenshots"
 readme = "README.md"
 license = { text = "MIT" }
@@ -43,6 +43,12 @@ packages = ["src/snaptab"]
 artifacts = [
     "src/snaptab/extension/*",
     "src/snaptab/skill/*",
+    "src/snaptab/uia_worker/SnapTabUiaWorker.csproj",
+    "src/snaptab/uia_worker/Program.cs",
+]
+exclude = [
+    "src/snaptab/uia_worker/obj/**",
+    "src/snaptab/uia_worker/bin/**",
 ]
 
 [tool.hatch.build.targets.sdist]

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/LinMhlaDoRh/snaptab/releases"><img src="https://img.shields.io/badge/release-v0.7.1-111827?style=flat-square" alt="Release v0.7.1"></a>
+  <a href="https://github.com/LinMhlaDoRh/snaptab/releases"><img src="https://img.shields.io/badge/release-v1.0.0-111827?style=flat-square" alt="Release v1.0.0"></a>
   <a href="https://github.com/LinMhlaDoRh/snaptab/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/LinMhlaDoRh/snaptab/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-2563eb?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
@@ -40,7 +40,7 @@ Most AI browser tools burn thousands of tokens per step on full-page screenshots
 | Vision / Screenshot Loops | ~18,000–32,000 tokens | Rarely | Fragile pixels | Automation bar |
 | Full-Surface Browser MCP (25–75 tools) | ~5,000–17,000+ tokens | Rarely | Separate server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab `v0.7.1`** | **~120–450 tokens** *(~0–35 via `replay` / `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
+| **SnapTab `v1.0.0`** | **~120–450 tokens** *(~0–35 via `replay` / `macro`; 532-tok 5-tool MCP)* | **Yes (Chrome, Edge, Brave)** | **Yes (`.NET 10` UIA, ~33 ms snap)** | **None (Pinned MV3 + Native Messaging)** |
 
 ---
 
@@ -140,10 +140,11 @@ Every number below is measured live on real websites, live browser tabs, and liv
 | **Search on a browser** (Wikipedia) | `open` (17) → `snap --only inputs` (40) → `fill --submit --settle` (12) → `grep` (141) | **210 tok** | 4.2 s |
 | **Open a new tab & search** (Hacker News) | `newtab` (18) → `snap --detail minimal` (15) → `grep` (61) | **94 tok** | 2.6 s |
 | **Reuse an already-opened tab** | `tabs` (27) → `go wikipedia --snap` (133) → `snap --diff` (35) | **195 tok** | 2.1 s |
-| **Windows desktop open & traverse** (Calculator) | `installed` (6) → `launch` (13) → `windows` (414) → `snap` (159) → `snap --diff` (20) → `close` (15) | **627 tok** *(0 screenshots)* | 14.4 s |
-| **Action Cache warm replay + self-heal** | Cold `snap`+`click --cache-as` (61 tok) → Warm `replay` (**32 tok**, -47.5%) → DOM redesign self-heal (**36 tok**, 0 LLM calls) | **32–36 tok** | 0.58 s (warm) |
-| **Tier-0 zero-browser read + TTL / `304`** | ArXiv `read` (277 tok, 646 ms) → TTL hit (**48 tok**, 367 ms) · SSR `__NEXT_DATA__` (60 ms) → `ETag 304` (54 ms, 0 body bytes) | **48 tok** (TTL) | 0.05–0.37 s |
-| **TOON 25-card grid folding** | 25 product cards: 3,430 raw HTML chars (~858 tok) → 1,837 chars (~460 tok, **-46.4%**) with per-card price/rating/stock | **460 tok** | 0.35 s |
+| **Windows desktop `.NET 10` UIA snap** (Calculator) | Persistent `.NET 10` worker (`CacheRequest`, `PerMonitorV2` DPI) vs. v0.7.1 PowerShell CLR | **159 tok** *(0 screenshots)* | **33.1–36.6 ms** *(44×–48.8× faster than 1,614 ms)* |
+| **Tier-0 byte-slicer & RSC Flight** (557 KB pages) | `__NEXT_DATA__` byte-slicer (**0.67 ms**) · Next.js App Router `self.__next_f` linear parser (**0.98 ms**) | **48 tok** (TTL) | **0.67–0.98 ms** |
+| **Minimal 5-tool MCP server** (`snaptab mcp`) | `see`, `act`, `state`, `run`, `vision` over JSON-RPC 2.0 stdio | **532 schema tok** *(-96.1% vs. Playwright MCP)* | <5 ms dispatch |
+| **Action Cache 4-shape PIC + Trace-JIT** | Cold `snap`+`click --cache-as` (61 tok) → Warm `replay` (**32 tok**, 0 heals across A/B variants) | **32–36 tok** | 0.58 s (warm) |
+| **TOON 25-card grid folding** | 25 product cards: 3,430 raw HTML chars (~858 tok) → 1,837 chars (~460 tok, **-46.4%**) + key-anchored `SHIFT` diffs | **460 tok** | 0.35 s |
 
 ---
 
@@ -162,16 +163,15 @@ flowchart LR
 
 ### Key Capabilities
 
-1. **Tier-0 Zero-Browser Web & Platform Engine (`read` / `search`)** — Native Python stdlib readers and searchers for **GitHub**, **YouTube** (`--subtitles` VTT deduplication via `yt-dlp`, oEmbed fallback), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web**. Includes automatic **SSR hydration & JSON-LD** extraction (`__NEXT_DATA__`, `__NUXT__`, `__APOLLO_STATE__`, `application/ld+json`), **`ETag` / `304 Not Modified`** conditional caching, 60-second TTL deduplication (`UNCHANGED #<hash>`), disk spill to `~/.snaptab/cache/`, and `--grep` line filtering.
-2. **Zero-Prompt Live Browser Bridge (`go` / `--attach` / `fetch`)** — Drives your already-open Chrome, Edge, or Brave tabs via an outbound MV3 Service Worker (`chrome.tabs` + `chrome.scripting`, persisted across sleeps via `chrome.storage.session`). Features:
-   - **3-level progressive disclosure**: `snap --detail minimal | summary | full`, `--viewport-only` with overflow counts, and semantic `data-testid`/`id`/class fallback labels.
-   - **Deep DOM piercing**: Discovers and interacts with `@ref` elements inside **open Shadow DOM** and **same-origin `<iframe>`s** in both Playwright and MV3 extension modes.
-   - **Quake-III 32-slot ring-buffer deltas (`--since <seq>`) & 64-bit SimHash loop breaker** (`[LOOP WARNING]` when consecutive actions leave page state unchanged).
-   - **RoadRunner / DEPTA TOON card folding**: Collapses ≥3 isomorphic repeating cards into compact read-only TOON tables while preserving per-card metadata.
-   - **Zero-vision Flutter Web accessibility activation** & opportunistic **W3C WebMCP (`navigator.modelContext`)** probe.
-3. **Automatic Self-Healing Action Cache & Cookie Dismissal (`--cache-as`, `replay`, `dismiss-cookies`)** — Records durable selectors (`[data-testid]`, `#id`, `[name]`, `[aria-label]`, `[placeholder]`, `text=...`) keyed by `host[:port]` + normalized path (`/order/{id}`), replays recurring actions in 1 command without `snap`, automatically self-heals when selectors drift, and dismisses cookie banners (preferring `Reject All`) with async visibility verification.
-4. **Zero-Screenshot Windows Desktop UIA (`app`)** — Walks native Windows UI Automation trees using pre-compiled Win32 interop (`~/.snaptab/SnapTabWin32_v1.dll`) and batched `CacheRequest` queries, returning the exact same `[ref]` + persisted `--diff` format and invoking controls via `InvokePattern` / `ValuePattern` / `TogglePattern`.
-5. **Unified Batching, Assertions, & 0-Token Macros (`run` / `assert` / `macro`)** — Combine browser steps, deterministic `assert` post-conditions (`--url-contains`, `--text-contains`, `--exists`), and `app.*` desktop steps into a single JSON batch or parameterized `{{var}}` macro.
+1. **Tier-0 Zero-Browser Web & Platform Engine (`read` / `search`)** — Native readers and 3-tier resilient search (optional commercial APIs → optional local SearXNG → parallel keyless metasearch) across **GitHub**, **YouTube** (`--subtitles` VTT deduplication via `yt-dlp`), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web**. Includes sub-millisecond **`__NEXT_DATA__` byte-slicing**, linear **Next.js App Router `self.__next_f` RSC Flight** assembly, **`ETag` / `304 Not Modified`** caching, and a `17.55 KiB` Bloom filter tracker screen.
+2. **Tier-1 Zero-DOM Shadow APIs (`shadow-apis` / `shadow-replay`)** — Automatically records JSON and GraphQL exchanges during browsing, scrubs auth/cookie headers to `{{session:domain}}`, and replays GET/POST/GraphQL endpoints directly over HTTP with live cookie hydration and IDPI sanitization.
+3. **Zero-Prompt Live Browser Bridge (`go` / `--attach` / `fetch`)** — Drives your already-open Chrome, Edge, or Brave tabs via a **pinned-ID MV3 extension** (`hoahpellelagommhpigdiijbhmekbiod`) with **Chrome Native Messaging (`com.snaptab.bridge`)** bootstrap and loopback WebSocket fallback. Features:
+   - **Deep DOM perception**: Pierces **closed Shadow DOM** (`chrome.dom.openOrClosedShadowRoot` in MV3 + CDP `DOM.getDocument(pierce=true)` `n<backendNodeId>` rescue in Playwright), **cross-origin OOPIFs**, hybrid clickable `<div>`/`<span>` (differential `cursor:pointer` / React fiber), and **F6–F8 multi-point geometric occlusion** filtering.
+   - **Persistent SQLite WAL 32-slot ring buffer** (`--since <seq>`), **key-anchored TOON structural diffing** (`SHIFT ±k`, `-removed`, 85% MDL auto-fallback), and **64-bit SimHash loop detection**.
+   - **Zero-vision Canvas recovery** (Flutter Web accessibility, Google Docs SVG `aria-label`, optional `SNAPTAB_CANVAS_HOOK=1`) + **`vision-crop`** (`<=1280px` dirty-region PNG capture).
+4. **4-Shape PIC Action Cache & Trace-JIT Macros (`--cache-as`, `replay`, `macro`, `dismiss-cookies`)** — 4-shape Polymorphic Inline Cache absorbs A/B DOM variants with zero heals, `macro run` engages the Trace-JIT runner automatically when steps declare `intent` or `assert` guards, and `dismiss-cookies` verifies removal per domain.
+5. **Persistent `.NET 10` Windows Desktop UIA (`app`)** — Eliminates ~1,450 ms PowerShell CLR startup with a warm `.NET 10` UIA worker (~33 ms `app snap`), `PerMonitorV2` DPI normalization, `UIA_IsPasswordPropertyId` redaction, privacy-flagged `app clipboard-secret`, and cross-platform `PlatformAdapter` hooks.
+6. **Minimal 5-Tool MCP Server (`snaptab mcp`)** — Exposes `see`, `act`, `state`, `run`, and `vision` over JSON-RPC 2.0 stdio in **532 schema tokens** (-96.1% vs. Playwright MCP).
 
 ---
 
@@ -230,7 +230,17 @@ snaptab app fill 3 "Draft notes" --window Notepad     # Set text via UIA ValuePa
 snaptab app click 4 --window Notepad --diff           # Invoke button via UIA InvokePattern + diff
 snaptab app keys "Ctrl+S" --window Notepad            # Send keyboard shortcut
 snaptab app launch calc                               # Launch an installed app
+snaptab app clipboard-secret "my-token"               # Privacy-flagged clipboard copy (excluded from Win+V / Cloud)
 snaptab app autostart                                 # Auto-start desktop UIA daemon silently on login
+```
+
+### Shadow APIs, Canvas Vision Crop, & Minimal 5-Tool MCP
+
+```bash
+snaptab shadow-apis --domain example.com              # List captured JSON/GraphQL Shadow API recipes
+snaptab shadow-replay GetOrders                       # Replay captured endpoint directly over HTTP (0-DOM)
+snaptab vision-crop --selector canvas --max-edge 1280 # <=1280px cropped PNG + zero-vision canvas text
+snaptab mcp                                           # Run minimal 5-tool MCP server over stdio (532 schema tok)
 ```
 
 ### Batching (`run`), 0-Token Macros (`macro`), & Diagnostics
@@ -252,10 +262,10 @@ snaptab doctor
 
 ## Security & Privacy
 
-- **Loopback-only authenticated daemons**: Local HTTP servers (`19223`, `19225`, `19227`) bind strictly to `127.0.0.1`, require a per-user `X-SnapTab-Token` (`~/.snaptab/auth.token`) + `Content-Type: application/json`, and reject cross-origin (`Origin`) HTTP requests.
-- **Strict CSWSH protection**: The WebSocket bridge (`127.0.0.1:19226`) enforces an extension-only `Origin` allowlist (`chrome-extension://`, `extension://`, `moz-extension://`), rejecting `http://`, `https://`, `file://`, and `Origin: null` (sandboxed `<iframe>` attacks).
-- **Password safety**: `<input type="password">` values are never echoed by `snap` or `forms` and are never persisted by `action_cache.json`.
-- **Prompt-injection & anti-bot hygiene**: Zero-width spoofing characters and obvious indirect prompt-injection directives are sanitized on extracted web/page text (with optional `SNAPTAB_UNTRUSTED_FENCE=1`), and CAPTCHA/Cloudflare human-verification gates halt cleanly instead of being bypassed.
+- **Pinned Extension & Native Messaging**: The bundled MV3 extension embeds a fixed 2048-bit RSA `"key"` (`hoahpellelagommhpigdiijbhmekbiod`), bootstraps automatically over **Chrome Native Messaging** (`com.snaptab.bridge`), and rejects unpinned `chrome-extension://` origins or unauthenticated non-browser WebSocket clients (`1008`).
+- **Windows NTFS Protected DACLs & Job Objects**: `~/.snaptab/auth.token` is written atomically with a `SE_DACL_PROTECTED` Win32 ACL (`USER_SID:F`, `SYSTEM:F`, zero inherited ACEs). Daemons use `CREATE_BREAKAWAY_FROM_JOB` and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so child browser processes never orphan.
+- **Declarative Policy Engine & NOCA Controls**: Optional `~/.snaptab/policy.json` (`forbid > approve > permit`), `{{secret:NAME}}` dispatch-time substitution, observation-bound `@<snap_id>:<ref>` (`STALE_REF`), reconciliation WAL (`~/.snaptab/action_wal.jsonl`), and exact-call single-use `SNAPTAB_APPROVAL_TOKEN` enforcement.
+- **4-Layer IDPI & Anti-Bot Hygiene**: Strips zero-width/BiDi/Unicode Tag/PUA characters, redacts prompt-injection directives, wraps untrusted web text in default-ON Spotlighting delimiters (`SNAPTAB_UNTRUSTED_FENCE=0` to disable), supports CaMeL `block_tainted_sinks`, and halts immediately with `BLOCKED_ANTIBOT` on CAPTCHA/Cloudflare walls.
 - See [SECURITY.md](SECURITY.md) for the full security policy.
 
 ---
@@ -266,7 +276,7 @@ snaptab doctor
 # Install editable with dev dependencies
 uv pip install -e ".[dev]"
 
-# Run syntax checks and the full 33-test unit + live integration suite
+# Run syntax checks and the full 59-test unit + live integration suite
 node --check src/snaptab/extension/background.js
 uv run --with pytest pytest -v
 

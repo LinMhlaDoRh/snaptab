@@ -24,7 +24,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "snaptab/0.7.1 (+https://github.com/LinMhlaDoRh/snaptab)"
+USER_AGENT = "snaptab/1.0.0 (+https://github.com/LinMhlaDoRh/snaptab)"
 
 NATIVE_CHANNELS = {
     "web",
@@ -62,26 +62,7 @@ _VTT_TIME_RE = re.compile(
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-_IDPI_PATTERNS = (
-    re.compile(r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b"),
-    re.compile(r"(?i)\bdisregard\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions?|rules?)\b"),
-    re.compile(r"(?i)<\|\s*(?:im_start|system|endoftext)\s*\|>"),
-    re.compile(r"(?i)\byou\s+are\s+now\s+(?:in\s+)?developer\s+mode\b"),
-)
-
-
-def sanitize_untrusted_text(text: str) -> tuple[str, bool]:
-    """Strip invisible Unicode spoofing chars and neutralize obvious prompt-injection directives."""
-    if not text:
-        return "", False
-    cleaned = _ZERO_WIDTH_RE.sub("", text)
-    flagged = False
-    for pat in _IDPI_PATTERNS:
-        if pat.search(cleaned):
-            flagged = True
-            cleaned = pat.sub("[REDACTED_PROMPT_INJECTION]", cleaned)
-    return cleaned, flagged
+from snaptab.security import sanitize_untrusted_text
 
 
 def is_antibot_text(text: str) -> bool:
@@ -596,65 +577,254 @@ def _read_via_jina(url: str, timeout: float = 12.0) -> dict[str, Any] | None:
         return None
 
 
-_JSONLD_RE = re.compile(
-    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-    re.I | re.S,
+_JSONLD_OPEN_RE = re.compile(
+    r'<script\b[^>]*\btype\s*=\s*["\']application/ld\+json["\'][^>]*>',
+    re.I,
 )
-_NEXT_DATA_RE = re.compile(
-    r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
-    re.I | re.S,
+_NEXT_DATA_OPEN_RE = re.compile(
+    r'<script\b[^>]*\bid\s*=\s*["\']__NEXT_DATA__["\'][^>]*>',
+    re.I,
 )
-_STATE_BLOB_RE = re.compile(
-    r'window\.(__NUXT__|__APOLLO_STATE__|__INITIAL_STATE__)\s*=\s*(\{.*?\})\s*;',
-    re.S,
+_STATE_ASSIGN_RE = re.compile(
+    r'window\.(__NUXT__|__APOLLO_STATE__|__PRELOADED_STATE__|__INITIAL_STATE__)\s*=\s*\{',
 )
+_MAX_HYDRATION_BYTES = 8 * 1024 * 1024
 
 
 def _compact_json_summary(obj: Any, max_chars: int = 2500) -> str:
-    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return raw if len(raw) <= max_chars else raw[:max_chars] + "..."
 
 
-def extract_ssr_and_jsonld(raw_html: str) -> dict[str, Any] | None:
-    """Tier-0 extraction of SSR hydration blobs (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__) and JSON-LD."""
-    m_next = _NEXT_DATA_RE.search(raw_html)
-    if m_next:
-        try:
-            data = json.loads(m_next.group(1).strip())
-            page_props = (data.get("props") or {}).get("pageProps")
-            build_id = data.get("buildId", "")
-            payload = page_props if page_props is not None else data
-            title = ""
-            if isinstance(payload, dict):
-                title = str(payload.get("title") or payload.get("name") or "")
-            hdr = f"[__NEXT_DATA__ buildId={build_id}]" if build_id else "[__NEXT_DATA__]"
-            return {
-                "kind": "next-data",
-                "title": title,
-                "build_id": build_id,
-                "text": f"{hdr}\n{_compact_json_summary(payload)}",
-            }
-        except Exception:
-            pass
+def _extract_balanced_json_object(src: str, open_brace_idx: int, max_len: int = 512_000) -> str | None:
+    """Linear O(n) balanced-brace JSON object extractor with zero regex backtracking."""
+    n = min(len(src), open_brace_idx + max_len)
+    if open_brace_idx < 0 or open_brace_idx >= n or src[open_brace_idx] != "{":
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(open_brace_idx, n):
+        ch = src[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_brace_idx : i + 1]
+    return None
 
-    m_state = _STATE_BLOB_RE.search(raw_html)
-    if m_state:
-        kind_raw, blob = m_state.group(1), m_state.group(2)
+
+def _extract_next_data_fast(raw_html: str) -> dict[str, Any] | None:
+    """Sub-millisecond byte-level __NEXT_DATA__ slicer (no dot-all regex backtracking)."""
+    if len(raw_html) > _MAX_HYDRATION_BYTES or "__NEXT_DATA__" not in raw_html:
+        return None
+    m_open = _NEXT_DATA_OPEN_RE.search(raw_html)
+    if not m_open:
+        return None
+    start = m_open.end()
+    end = raw_html.find("</script>", start)
+    if end == -1:
+        end = raw_html.lower().find("</script>", start)
+    if end == -1:
+        return None
+    try:
+        data = json.loads(raw_html[start:end].strip())
+        page_props = (data.get("props") or {}).get("pageProps")
+        build_id = str(data.get("buildId") or "")
+        payload = page_props if page_props is not None else data
+        title = ""
+        if isinstance(payload, dict):
+            title = str(payload.get("title") or payload.get("name") or "")
+        hdr = f"[__NEXT_DATA__ buildId={build_id}]" if build_id else "[__NEXT_DATA__]"
+        return {
+            "kind": "next-data",
+            "title": title,
+            "build_id": build_id,
+            "text": f"{hdr}\n{_compact_json_summary(payload)}",
+        }
+    except Exception:
+        return None
+
+
+def _extract_rsc_flight(raw_html: str) -> dict[str, Any] | None:
+    """Linear Next.js App Router self.__next_f.push([1, '...']) RSC Flight chunk assembler."""
+    if len(raw_html) > _MAX_HYDRATION_BYTES or "self.__next_f.push(" not in raw_html:
+        return None
+    marker = "self.__next_f.push("
+    pos = 0
+    chunks: list[str] = []
+    n = len(raw_html)
+    while True:
+        idx = raw_html.find(marker, pos)
+        if idx == -1:
+            break
+        cur = idx + len(marker)
+        # Expect `[1,"..."]` (allow whitespace)
+        while cur < n and raw_html[cur] in " \t\r\n":
+            cur += 1
+        if cur >= n or raw_html[cur] != "[":
+            pos = cur
+            continue
+        cur += 1
+        while cur < n and raw_html[cur] in " \t\r\n":
+            cur += 1
+        if cur >= n or raw_html[cur] != "1":
+            pos = cur
+            continue
+        cur += 1
+        while cur < n and raw_html[cur] in " \t\r\n,":
+            cur += 1
+        if cur >= n or raw_html[cur] != '"':
+            pos = cur
+            continue
+        # Linear scan for closing unescaped quote
+        str_start = cur
+        cur += 1
+        esc = False
+        while cur < n:
+            ch = raw_html[cur]
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                break
+            cur += 1
+        if cur < n and raw_html[cur] == '"':
+            try:
+                decoded = json.loads(raw_html[str_start : cur + 1])
+                if isinstance(decoded, str):
+                    chunks.append(decoded)
+            except Exception:
+                pass
+        pos = cur + 1
+
+    if not chunks:
+        return None
+
+    flight_stream = "".join(chunks)
+    records: dict[str, Any] = {}
+    extracted_strings: list[str] = []
+    title = ""
+
+    for line in flight_stream.splitlines():
+        if ":" not in line:
+            continue
+        cid, rest = line.split(":", 1)
+        cid = cid.strip()
+        rest = rest.strip()
+        if not rest:
+            continue
+        # Skip client module import records (I[...]) and hint records (HL/H)
+        if rest[0] in ("I", "H", "E") and (len(rest) == 1 or rest[1] in ("[", "{", '"')):
+            continue
+        payload_str = rest[1:] if rest[0] in ("T", "S") and len(rest) > 1 and rest[1] in ('"', "{", "[") else rest
         try:
-            data = json.loads(blob)
-            kind = kind_raw.strip("_").lower().replace("_", "-")
-            return {
-                "kind": kind,
-                "title": "",
-                "text": f"[{kind_raw}]\n{_compact_json_summary(data)}",
-            }
+            val = json.loads(payload_str)
+            records[cid] = val
         except Exception:
-            pass
+            if len(rest) >= 12:
+                records[cid] = rest
+
+    def _collect_text(obj: Any, depth: int = 0) -> None:
+        nonlocal title
+        if depth > 14 or len(extracted_strings) >= 120:
+            return
+        if isinstance(obj, str):
+            s = obj.strip()
+            if s.startswith(("$L", "$@", "$F", "$S")) or len(s) < 3:
+                return
+            if s.startswith("$") and len(s) <= 8:
+                ref_id = s[1:]
+                if ref_id in records and depth < 10:
+                    _collect_text(records[ref_id], depth + 1)
+                return
+            if not s.startswith(("http://", "https://", "/_next/")) and s not in extracted_strings:
+                extracted_strings.append(s)
+        elif isinstance(obj, list):
+            # React element tuple: ["$", tag, key, props]
+            if len(obj) >= 4 and obj[0] == "$" and isinstance(obj[1], str) and isinstance(obj[3], dict):
+                tag = obj[1].lower()
+                props = obj[3]
+                if tag == "title" and not title and isinstance(props.get("children"), str):
+                    title = props["children"].strip()
+                if tag not in ("script", "style", "meta", "link"):
+                    _collect_text(props.get("children"), depth + 1)
+                return
+            for item in obj:
+                _collect_text(item, depth + 1)
+        elif isinstance(obj, dict):
+            for k in ("title", "name", "headline", "description", "body", "content", "price", "children"):
+                if k in obj:
+                    if k in ("title", "headline") and not title and isinstance(obj[k], str):
+                        title = obj[k].strip()
+                    _collect_text(obj[k], depth + 1)
+
+    for rec in records.values():
+        _collect_text(rec)
+
+    if not extracted_strings and not records:
+        return None
+
+    summary = "\n".join(extracted_strings[:60]) if extracted_strings else _compact_json_summary(records)
+    return {
+        "kind": "rsc-flight",
+        "title": title,
+        "chunks": len(chunks),
+        "text": f"[RSC_FLIGHT chunks={len(chunks)}]\n{summary[:2500]}",
+    }
+
+
+def extract_ssr_and_jsonld(raw_html: str) -> dict[str, Any] | None:
+    """Tier-0 cascade: __NEXT_DATA__ (byte slicer) -> self.__next_f (RSC Flight) -> window.__STATE__ -> JSON-LD."""
+    next_res = _extract_next_data_fast(raw_html)
+    if next_res:
+        return next_res
+
+    rsc_res = _extract_rsc_flight(raw_html)
+    if rsc_res:
+        return rsc_res
+
+    m_state = _STATE_ASSIGN_RE.search(raw_html)
+    if m_state:
+        kind_raw = m_state.group(1)
+        blob = _extract_balanced_json_object(raw_html, m_state.end() - 1)
+        if blob:
+            try:
+                data = json.loads(blob)
+                kind = kind_raw.strip("_").lower().replace("_", "-")
+                return {
+                    "kind": kind,
+                    "title": "",
+                    "text": f"[{kind_raw}]\n{_compact_json_summary(data)}",
+                }
+            except Exception:
+                pass
 
     jsonld_items: list[Any] = []
-    for m in _JSONLD_RE.finditer(raw_html):
+    pos = 0
+    while True:
+        m_ld = _JSONLD_OPEN_RE.search(raw_html, pos)
+        if not m_ld:
+            break
+        start = m_ld.end()
+        end = raw_html.find("</script>", start)
+        if end == -1:
+            break
+        pos = end + 9
         try:
-            parsed = json.loads(m.group(1).strip())
+            parsed = json.loads(raw_html[start:end].strip())
             if isinstance(parsed, dict):
                 parsed = {k: v for k, v in parsed.items() if k != "@context"}
             jsonld_items.append(parsed)
@@ -853,6 +1023,263 @@ def _search_ddg_html(query: str, limit: int = 5, timeout: float = 12.0) -> list[
     return items
 
 
+def _search_brave_api(query: str, limit: int = 5, timeout: float = 10.0) -> list[dict[str, str]]:
+    api_key = os.environ.get("BRAVE_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("BRAVE_API_KEY not set")
+    url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode({"q": query, "count": limit})
+    _, _, body = _http_get(url, headers={"Accept": "application/json", "X-Subscription-Token": api_key}, timeout=timeout)
+    data = json.loads(body)
+    out: list[dict[str, str]] = []
+    for r in ((data.get("web") or {}).get("results") or [])[:limit]:
+        out.append({
+            "title": str(r.get("title") or "").strip(),
+            "url": str(r.get("url") or "").strip(),
+            "snippet": str(r.get("description") or "").strip()[:220],
+            "engine": "brave-api",
+        })
+    return out
+
+
+def _search_tavily_api(query: str, limit: int = 5, timeout: float = 12.0) -> list[dict[str, str]]:
+    api_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("TAVILY_API_KEY not set")
+    payload = json.dumps({"api_key": api_key, "query": query, "max_results": limit}).encode("utf-8")
+    _, _, body = _http_get("https://api.tavily.com/search", headers={"Content-Type": "application/json"}, data=payload, timeout=timeout)
+    data = json.loads(body)
+    out: list[dict[str, str]] = []
+    for r in (data.get("results") or [])[:limit]:
+        out.append({
+            "title": str(r.get("title") or "").strip(),
+            "url": str(r.get("url") or "").strip(),
+            "snippet": str(r.get("content") or "").strip()[:220],
+            "engine": "tavily-api",
+        })
+    return out
+
+
+def _search_serper_api(query: str, limit: int = 5, timeout: float = 10.0) -> list[dict[str, str]]:
+    api_key = os.environ.get("SERPER_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("SERPER_API_KEY not set")
+    payload = json.dumps({"q": query, "num": limit}).encode("utf-8")
+    _, _, body = _http_get(
+        "https://google.serper.dev/search",
+        headers={"Content-Type": "application/json", "X-API-KEY": api_key},
+        data=payload,
+        timeout=timeout,
+    )
+    data = json.loads(body)
+    out: list[dict[str, str]] = []
+    for r in (data.get("organic") or [])[:limit]:
+        out.append({
+            "title": str(r.get("title") or "").strip(),
+            "url": str(r.get("link") or "").strip(),
+            "snippet": str(r.get("snippet") or "").strip()[:220],
+            "engine": "serper-api",
+        })
+    return out
+
+
+def _search_searxng(query: str, limit: int = 5, timeout: float = 10.0) -> list[dict[str, str]]:
+    base = os.environ.get("SNAPTAB_SEARXNG_URL", "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("SNAPTAB_SEARXNG_URL not set")
+    url = f"{base}/search?" + urllib.parse.urlencode({"q": query, "format": "json"})
+    _, _, body = _http_get(url, headers={"Accept": "application/json"}, timeout=timeout)
+    data = json.loads(body)
+    out: list[dict[str, str]] = []
+    for r in (data.get("results") or [])[:limit]:
+        out.append({
+            "title": str(r.get("title") or "").strip(),
+            "url": str(r.get("url") or "").strip(),
+            "snippet": str(r.get("content") or "").strip()[:220],
+            "engine": str(r.get("engine") or "searxng"),
+        })
+    return out
+
+
+def _search_ddg_lite(query: str, limit: int = 5, timeout: float = 10.0) -> list[dict[str, str]]:
+    url = "https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query})
+    _, _, body = _http_get(url, headers={"Accept": "text/html"}, timeout=timeout)
+    if is_antibot_text(body) or "anomaly-modal" in body.lower():
+        raise RuntimeError("DDG Lite returned an anti-bot challenge.")
+    items: list[dict[str, str]] = []
+    for m in re.finditer(r'<a[^>]+class=["\']result-link["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', body, re.I | re.S):
+        href = html.unescape(m.group(1))
+        if "uddg=" in href:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            href = (qs.get("uddg") or [href])[0]
+        title = re.sub(r"\s+", " ", html.unescape(_TAG_RE.sub("", m.group(2)))).strip()
+        if title and href:
+            items.append({"title": title, "url": href, "snippet": "", "engine": "ddg-lite"})
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _search_mojeek(query: str, limit: int = 5, timeout: float = 10.0) -> list[dict[str, str]]:
+    url = "https://www.mojeek.com/search?" + urllib.parse.urlencode({"q": query})
+    _, _, body = _http_get(url, headers={"Accept": "text/html"}, timeout=timeout)
+    if is_antibot_text(body):
+        raise RuntimeError("Mojeek returned an anti-bot challenge.")
+    items: list[dict[str, str]] = []
+    for m in re.finditer(r'<a[^>]+class=["\']title["\'][^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', body, re.I | re.S):
+        href = html.unescape(m.group(1)).strip()
+        title = re.sub(r"\s+", " ", html.unescape(_TAG_RE.sub("", m.group(2)))).strip()
+        if title and href.startswith(("http://", "https://")):
+            items.append({"title": title, "url": href, "snippet": "", "engine": "mojeek"})
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _search_wikipedia_fallback(query: str, limit: int = 5, timeout: float = 8.0) -> list[dict[str, str]]:
+    _, _, raw = _http_get(
+        "https://en.wikipedia.org/w/api.php?"
+        + urllib.parse.urlencode({"action": "opensearch", "search": query, "limit": limit, "format": "json"}),
+        timeout=timeout,
+    )
+    arr = json.loads(raw)
+    titles, descs, urls = (arr[1], arr[2], arr[3]) if len(arr) >= 4 else ([], [], [])
+    return [
+        {"title": t, "url": u, "snippet": d[:200], "engine": "wikipedia"}
+        for t, d, u in zip(titles, descs, urls)
+        if t and u
+    ]
+
+
+def _search_web_resilient(query: str, channel: str, limit: int = 5) -> dict[str, Any]:
+    """3-Tier resilient search router: Commercial APIs -> Local SearXNG -> Parallel Keyless Metasearch."""
+    import concurrent.futures
+
+    unresponsive: list[list[str]] = []
+
+    # Tier 1: Commercial API circuit breaker (only invoked when user sets an API key)
+    tier1_providers: list[tuple[str, str, Any]] = [
+        ("brave-api", "BRAVE_API_KEY", _search_brave_api),
+        ("tavily-api", "TAVILY_API_KEY", _search_tavily_api),
+        ("serper-api", "SERPER_API_KEY", _search_serper_api),
+    ]
+    for eng, env_key, fn in tier1_providers:
+        if os.environ.get(env_key, "").strip():
+            try:
+                items = fn(query, limit=limit)
+                if items:
+                    return {
+                        "ok": True,
+                        "source": eng,
+                        "channel": channel,
+                        "query": query,
+                        "items": items[:limit],
+                        "unresponsive_engines": unresponsive,
+                    }
+            except Exception as exc:
+                unresponsive.append([eng, str(exc)])
+
+    if os.environ.get("EXA_API_KEY", "").strip():
+        exa_items = _search_exa_free(query, limit=limit)
+        if exa_items:
+            for it in exa_items:
+                it.setdefault("engine", "exa-api")
+            return {
+                "ok": True,
+                "source": "exa-api",
+                "channel": channel,
+                "query": query,
+                "items": exa_items[:limit],
+                "unresponsive_engines": unresponsive,
+            }
+        unresponsive.append(["exa-api", "empty or error"])
+
+    # Tier 2: Optional external local SearXNG service (AGPL-isolated)
+    if os.environ.get("SNAPTAB_SEARXNG_URL", "").strip():
+        try:
+            sx_items = _search_searxng(query, limit=limit)
+            if sx_items:
+                return {
+                    "ok": True,
+                    "source": "searxng",
+                    "channel": channel,
+                    "query": query,
+                    "items": sx_items[:limit],
+                    "unresponsive_engines": unresponsive,
+                }
+            unresponsive.append(["searxng", "0 results"])
+        except Exception as exc:
+            unresponsive.append(["searxng", str(exc)])
+
+    # Tier 3: Parallel keyless metasearch with deduplication and per-engine fault tolerance
+    def _run_exa() -> list[dict[str, str]]:
+        res = _search_exa_free(query, limit=limit, timeout=8.0)
+        if not res:
+            raise RuntimeError("rate-limited or empty")
+        for it in res:
+            it.setdefault("engine", "exa-free")
+        return res
+
+    engines: list[tuple[str, Any]] = [
+        ("exa-free", _run_exa),
+        ("ddg-html", lambda: [{**it, "engine": "ddg-html"} for it in _search_ddg_html(query, limit=limit, timeout=8.0)]),
+        ("ddg-lite", lambda: _search_ddg_lite(query, limit=limit, timeout=8.0)),
+        ("mojeek", lambda: _search_mojeek(query, limit=limit, timeout=8.0)),
+        ("wikipedia", lambda: _search_wikipedia_fallback(query, limit=limit, timeout=8.0)),
+    ]
+
+    merged: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    used_engines: list[str] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(engines)) as pool:
+        futs = {pool.submit(fn): name for name, fn in engines}
+        by_engine: dict[str, list[dict[str, str]]] = {}
+        for fut in concurrent.futures.as_completed(futs, timeout=12.0):
+            name = futs[fut]
+            try:
+                res_items = fut.result()
+                if res_items:
+                    by_engine[name] = res_items
+                else:
+                    unresponsive.append([name, "0 results"])
+            except Exception as exc:
+                unresponsive.append([name, str(exc)])
+
+    # Merge in priority order so general web engines rank ahead of encyclopedia fallback
+    for name, _ in engines:
+        for it in by_engine.get(name, []):
+            u = it.get("url", "").strip().rstrip("/")
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            merged.append(it)
+            if name not in used_engines:
+                used_engines.append(name)
+            if len(merged) >= limit:
+                break
+        if len(merged) >= limit:
+            break
+
+    if not merged:
+        return {
+            "ok": False,
+            "source": "metasearch",
+            "channel": channel,
+            "query": query,
+            "unresponsive_engines": unresponsive,
+            "error": f"All search providers failed ({', '.join(f'{e}: {r}' for e, r in unresponsive[:4])})",
+        }
+
+    return {
+        "ok": True,
+        "source": f"metasearch:{'+'.join(used_engines)}",
+        "channel": channel,
+        "query": query,
+        "items": merged[:limit],
+        "unresponsive_engines": unresponsive,
+    }
+
+
 def search_native(channel: str, query: str, limit: int = 5) -> dict[str, Any]:
     ch = channel.lower().strip()
     try:
@@ -952,26 +1379,7 @@ def search_native(channel: str, query: str, limit: int = 5) -> dict[str, Any]:
 
         # General web search (or site-scoped search for reddit, etc.)
         effective_query = f"site:reddit.com {query}" if ch == "reddit" else query
-        exa_items = _search_exa_free(effective_query, limit=limit)
-        if exa_items is not None:
-            return {"ok": True, "source": "exa-free", "channel": ch, "items": exa_items}
-        try:
-            ddg_items = _search_ddg_html(effective_query, limit=limit)
-        except Exception as ddg_exc:
-            return {
-                "ok": False,
-                "source": "web-search",
-                "channel": ch,
-                "error": f"Exa free MCP unavailable/rate-limited (set EXA_API_KEY for dedicated quota) and DuckDuckGo failed: {ddg_exc}",
-            }
-        if not ddg_items:
-            return {
-                "ok": False,
-                "source": "web-search",
-                "channel": ch,
-                "error": "Exa free MCP unavailable/rate-limited (set EXA_API_KEY) and DuckDuckGo HTML returned 0 results.",
-            }
-        return {"ok": True, "source": "ddg-html", "channel": ch, "items": ddg_items}
+        return _search_web_resilient(effective_query, channel=ch, limit=limit)
     except Exception as exc:
         return {"ok": False, "source": f"{ch}-native", "channel": ch, "error": str(exc)}
 

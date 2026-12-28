@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.0 — 2026-12-28
+
+- **Security, Native Messaging, & Policy Engine (`v0.8.0` milestone)**:
+  - **Pinned MV3 Extension ID & Chrome Native Messaging Host (`src/snaptab/native_host.py`, `src/snaptab/setup_cmd.py`, `src/snaptab/bridge.py`)**: Embedded a fixed 2048-bit RSA `"key"` in `manifest.json` (`hoahpellelagommhpigdiijbhmekbiod`), registered `com.snaptab.bridge` across Chrome/Edge/Brave, and enforced pinned extension origin + mandatory auth token for non-browser WebSocket clients (`1008`).
+  - **Windows NTFS Protected DACLs & Job Objects (`src/snaptab/win_security.py`)**: Atomic `write_protected_file()` with `SE_DACL_PROTECTED` (`USER_SID:F`, `SYSTEM:F`, zero inherited ACEs), `CREATE_BREAKAWAY_FROM_JOB` detached daemons, and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` child containment.
+  - **Declarative Policy Engine, NOCA Controls, & 4-Layer IDPI (`src/snaptab/policy.py`, `src/snaptab/security.py`)**: Cedar-style `forbid > approve > permit` PEP (`~/.snaptab/policy.json`, fail-closed on malformed JSON), `{{secret:NAME}}` substitution, `@<snap_id>:<ref>` `STALE_REF` guard, reconciliation WAL, exact-call single-use `SNAPTAB_APPROVAL_TOKEN` forwarding in `cli.py`, default-ON Spotlighting, PUA/BiDi/Unicode-tag stripping, and CaMeL `block_tainted_sinks`.
+  - **KV-Cache Deterministic JSON Stdout**: Standardized `_dump_json()` (`sort_keys=True, separators=(",", ":")`) across `cli.py`, `daemon.py`, `bridge.py`, and `mcp_server.py`.
+- **Native `.NET 10` UIA Worker, Tier-0 Slicers, & Resilient Search (`v0.8.5` milestone)**:
+  - **Persistent `.NET 10` Windows UIA Worker (`src/snaptab/uia_worker/`, `src/snaptab/desktop.py`)**: Eliminates ~1,450 ms PowerShell CLR startup, dropping live Calculator `app snap` to **33.1–36.6 ms** (44×–48.8× faster) with `PerMonitorV2` DPI awareness, `UIA_IsPasswordPropertyId` redaction, and privacy-flagged `app clipboard-secret`.
+  - **Tier-0 Byte-Slicer, Linear RSC Flight Parser, & Bloom Filter (`src/snaptab/web.py`, `src/snaptab/bloom.py`)**: Sub-millisecond `__NEXT_DATA__` byte-slicing (`0.67 ms` on 557 KB), linear `self.__next_f` App Router assembly (`0.98 ms`), and `17.55 KiB` optimal Burton Bloom filter.
+  - **3-Tier Resilient Multi-Provider Web Search (`src/snaptab/web.py`)**: Commercial API keys → optional local SearXNG (`SNAPTAB_SEARXNG_URL`) → parallel keyless metasearch (`exa-free`, `ddg-html`, `ddg-lite`, `mojeek`, `wikipedia`) with URL dedup and `unresponsive_engines`.
+- **Deep Perception, SQLite WAL Ring, TOON Diff, & 4-Shape PIC (`v0.9.0` milestone)**:
+  - **Closed Shadow DOM, Cross-Origin OOPIFs, Clickable `<div>`, & F6–F8 Occlusion (`src/snaptab/dom.py`, `src/snaptab/daemon.py`, `src/snaptab/extension/background.js`)**: `chrome.dom.openOrClosedShadowRoot` in MV3, bounded CDP `DOM.getDocument(pierce=true)` `n<backendNodeId>` rescue, OOPIF frame collection, differential `cursor:pointer` / React fiber clickable `<div>` detection, and multi-point shadow-piercing `elementsFromPoint` occlusion checks.
+  - **SQLite WAL Ring Buffer & Key-Anchored TOON Structural Diffs (`src/snaptab/dom.py`)**: Persists 32-slot diff baselines across restarts, adds `SHIFT ±k`, `-removed`, 85% MDL auto-fallback, and script-aware UTF-8 `estimate_tokens()`.
+  - **4-Shape PIC Action Cache & Trace-JIT Macro Runner (`src/snaptab/action_cache.py`, `src/snaptab/macros.py`, `src/snaptab/cli.py`)**: Stores up to 4 selector shapes per intent (zero-heal A/B variant absorption) and auto-engages `run_macro_trace_jit()` for `intent`/`assert` macros.
+- **Shadow APIs, Stealth Escalation, Zero-Vision Canvas, & 5-Tool MCP (`v1.0.0` milestone)**:
+  - **Tier-1 Shadow API Recorder & Replay (`src/snaptab/shadow_api.py`, `snaptab shadow-apis`, `snaptab shadow-replay`)**: Captures JSON/GraphQL routes, scrubs auth headers, and replays GET/POST/GraphQL over direct HTTP with live cookie hydration and IDPI sanitization.
+  - **Stealth & `BLOCKED_ANTIBOT` (`src/snaptab/daemon.py`)**: Optional `SNAPTAB_STEALTH_ENGINE=patchright`, external `SNAPTAB_LIGHTPANDA_CDP`, `SNAPTAB_BLOCK_SW=1`, and immediate `BLOCKED_ANTIBOT` verdicts.
+  - **Zero-Vision Canvas Recovery & `vision-crop` (`src/snaptab/dom.py`, `src/snaptab/daemon.py`)**: Google Docs SVG `aria-label` recovery, opt-in `SNAPTAB_CANVAS_HOOK=1`, and `<=1280px` `snaptab vision-crop`.
+  - **Cross-Platform `PlatformAdapter` & Minimal 5-Tool MCP Server (`src/snaptab/desktop.py`, `src/snaptab/mcp_server.py`)**: `snaptab mcp` exposes `see`, `act`, `state`, `run`, `vision` in **532 schema tokens** (-96.1% vs. Playwright MCP).
+  - **Clean Packaging & 59/59 Live Tests**: Isolates `.NET` intermediate `obj/` builds under `~/.snaptab/uia-worker-obj/` so wheels ship zero build binaries.
+
 ## 0.7.1 — 2026-12-28 *(supersedes retracted `v0.7.0`)*
 
 - **Security Hardening**:

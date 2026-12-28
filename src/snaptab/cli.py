@@ -34,6 +34,11 @@ from snaptab.reach import (
 )
 
 
+def _dump_json(obj: Any) -> str:
+    """Deterministic, key-sorted, compact JSON serializer for KV-cache prefix stability."""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def _post(
     port: int,
     op: str,
@@ -42,7 +47,11 @@ def _post(
     browser: str | None = None,
 ) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}/"
-    payload: dict[str, Any] = {"op": op, "params": params}
+    eff_params = dict(params)
+    env_approval = os.environ.get("SNAPTAB_APPROVAL_TOKEN")
+    if env_approval and "_approval_token" not in eff_params:
+        eff_params["_approval_token"] = env_approval
+    payload: dict[str, Any] = {"op": op, "params": eff_params}
     if browser:
         payload["browser"] = browser
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -89,22 +98,9 @@ def _ensure_bridge() -> dict[str, Any] | None:
         str(DEFAULT_BRIDGE_WS_PORT),
     ]
     log_dir = Path.home() / ".snaptab"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with open(log_dir / "bridge.log", "wb") as log_file:
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": log_file,
-            "stderr": log_file,
-            "close_fds": True,
-        }
-        if os.name == "nt":
-            base_flags = 0x00000008 | 0x08000000 | 0x00000200
-            try:
-                subprocess.Popen(cmd, creationflags=base_flags | 0x01000000, **popen_kwargs)
-            except OSError:
-                subprocess.Popen(cmd, creationflags=base_flags, **popen_kwargs)
-        else:
-            subprocess.Popen(cmd, start_new_session=True, **popen_kwargs)
+    from snaptab.win_security import spawn_detached_daemon
+
+    spawn_detached_daemon(cmd, log_dir / "bridge.log")
     deadline = time.monotonic() + 6.0
     while time.monotonic() < deadline:
         st = _bridge_status()
@@ -131,17 +127,21 @@ def _desktop_status() -> dict[str, Any] | None:
 
 
 def _desktop_exec(op: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Execute a desktop UIA operation via the user-session daemon if running, else in-process."""
+    """Execute a desktop UIA operation via the user-session daemon if running, else via PlatformAdapter."""
     if _desktop_status():
         return _post(DEFAULT_DESKTOP_PORT, op, params, timeout=30.0)
-    from snaptab.desktop import DesktopController
+    from snaptab.desktop import get_platform_adapter
 
-    return DesktopController().execute(op, params)
+    adapter = get_platform_adapter()
+    try:
+        return adapter.execute(op, params)
+    finally:
+        adapter.close()
 
 
 def _print_desktop_result(op: str, res: dict[str, Any], as_json: bool) -> int:
     if as_json:
-        print(json.dumps(res, ensure_ascii=False))
+        print(_dump_json(res))
         return 0 if res.get("ok") else 1
     if not res.get("ok"):
         print(f"ERROR: {res.get('error', 'unknown error')}", file=sys.stderr)
@@ -213,25 +213,10 @@ def _ensure_daemon(
         cmd.extend(["--cdp", cdp_url, "--idle-timeout", "0"])
 
     log_dir = Path.home() / ".snaptab"
-    log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"daemon-{port}.log"
-    # Truncate old log so errors shown on failure are always from this launch
-    with open(log_path, "wb") as log_file:
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": log_file,
-            "stderr": log_file,
-            "close_fds": True,
-        }
-        if os.name == "nt":
-            DETACHED_PROCESS = 0x00000008
-            CREATE_NO_WINDOW = 0x08000000
-            CREATE_NEW_PROCESS_GROUP = 0x00000200
-            popen_kwargs["creationflags"] = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        else:
-            popen_kwargs["start_new_session"] = True
+    from snaptab.win_security import spawn_detached_daemon
 
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = spawn_detached_daemon(cmd, log_path)
 
     deadline = time.monotonic() + (65.0 if cdp_url else 20.0)
     while time.monotonic() < deadline:
@@ -281,8 +266,9 @@ def _short_text(s: str, max_len: int = 55) -> str:
 def _format_snap(data: dict[str, Any]) -> str:
     modal_tag = "[modal] " if data.get("modal") else ""
     seq_tag = f" #{data['seq']}" if data.get("seq") is not None else ""
+    sid_tag = f" {data['snap_id']}" if data.get("snap_id") else ""
     if data.get("detail") == "minimal":
-        hdr = f"{modal_tag}[minimal]{seq_tag} {_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | total={data.get('total_found', 0)}"
+        hdr = f"{modal_tag}[minimal]{seq_tag}{sid_tag} {_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | total={data.get('total_found', 0)}"
         lines = [hdr]
         for lm in data.get("landmarks", []):
             lines.append(f"- {lm['landmark']}: {lm['links']} links, {lm['buttons']} buttons, {lm['inputs']} inputs")
@@ -291,9 +277,9 @@ def _format_snap(data: dict[str, Any]) -> str:
         return "\n".join(lines)
     if data.get("diff"):
         base_tag = f" from #{data['base_seq']}" if data.get("base_seq") is not None else ""
-        hdr = f"{modal_tag}DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}{base_tag}){seq_tag} | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
+        hdr = f"{modal_tag}DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}{base_tag}){seq_tag}{sid_tag} | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
     else:
-        hdr = f"{modal_tag}{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}{seq_tag}"
+        hdr = f"{modal_tag}{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}{seq_tag}{sid_tag}"
     lines = [hdr]
     if data.get("loop_warning"):
         lines.append(str(data["loop_warning"]))
@@ -328,6 +314,13 @@ def _format_snap(data: dict[str, Any]) -> str:
         lines.append(" ".join(parts))
     for tb in data.get("toon_blocks", []):
         lines.append(tb)
+    for td in data.get("toon_diffs", []):
+        lines.append(td)
+    removed = data.get("removed") or []
+    if removed:
+        rem_parts = [f"@{r.get('ref')}" + (f' "{_short_text(str(r.get("label", "")), 24)}"' if r.get("label") else "") for r in removed[:6]]
+        extra_rem = f", ... (+{len(removed) - 6} more)" if len(removed) > 6 else ""
+        lines.append(f"-removed: {', '.join(rem_parts)}{extra_rem}")
     if data.get("below_viewport", 0) > 0:
         lines.append(f"(+{data['below_viewport']} more controls below; scroll to reveal)")
     return "\n".join(lines)
@@ -335,7 +328,7 @@ def _format_snap(data: dict[str, Any]) -> str:
 
 def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool = False) -> int:
     if as_json:
-        print(json.dumps(res, ensure_ascii=False))
+        print(_dump_json(res))
         return 0 if res.get("ok") else 1
 
     if not res.get("ok"):
@@ -358,7 +351,7 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         print(res.get("body", ""))
     elif op == "text":
         from snaptab.cache import check_or_store
-        from snaptab.web import sanitize_untrusted_text
+        from snaptab.security import sanitize_untrusted_text, spotlight_untrusted
 
         raw_txt, _ = sanitize_untrusted_text(str(res.get("text") or ""))
         sel_key = str(res.get("_selector") or "")
@@ -370,12 +363,10 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         )
         print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
         print("---")
-        if os.environ.get("SNAPTAB_UNTRUSTED_FENCE") == "1":
-            print("<<<UNTRUSTED_WEB_CONTENT>>>")
-            print(cached["text"])
-            print("<<<END_UNTRUSTED_WEB_CONTENT>>>")
-        else:
-            print(cached["text"])
+        body_out = cached["text"]
+        if not cached.get("unchanged"):
+            body_out = spotlight_untrusted(body_out, url=str(res.get("url") or ""))
+        print(body_out)
     elif op == "grep":
         print(
             f"GREP {res.get('matches_shown', 0)}/{res.get('total_matches', 0)} "
@@ -705,6 +696,18 @@ def build_parser() -> argparse.ArgumentParser:
     asp.add_argument("--remove", action="store_true", help="Remove the Startup shortcut")
     app_sub.add_parser("status", help="Check Windows UIA desktop daemon status")
     app_sub.add_parser("stop", help="Stop Windows UIA desktop daemon")
+    asp = app_sub.add_parser("clipboard-secret", help="Copy a secret to Windows clipboard excluded from Win+V history and Cloud Clipboard")
+    asp.add_argument("text")
+
+    sp = sub.add_parser("shadow-apis", help="List captured zero-DOM Shadow API (JSON/GraphQL) recipes")
+    sp.add_argument("--domain", default=None, help="Filter recipes by domain substring")
+    sp = sub.add_parser("shadow-replay", help="Replay a captured Shadow API recipe directly over HTTP (0-DOM)")
+    sp.add_argument("key", help="Recipe key, URL, or GraphQL operationName")
+    sp.add_argument("--body", default=None, help="Optional POST/GraphQL request body override")
+    sp = sub.add_parser("vision-crop", help="Capture a <=1280px cropped screenshot of a canvas/element with zero-vision text recovery")
+    sp.add_argument("--selector", default="canvas", help="CSS selector or @ref to crop (default: canvas)")
+    sp.add_argument("--path", default=None, help="Output PNG path")
+    sp.add_argument("--max-edge", type=int, default=1280, help="Maximum edge size in pixels (default: 1280)")
 
     sp = sub.add_parser("replay", help="0-token warm replay of a cached action intent with automatic self-healing")
     sp.add_argument("intent", help="Cached intent name (recorded via --cache-as)")
@@ -726,6 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("dismiss-cookies", help="Dismiss visible cookie/consent banner and cache winning selector per domain")
 
     sub.add_parser("doctor", help="Show unified status of browser bridge, desktop UIA, native web, and optional agent-reach")
+    sub.add_parser("mcp", help="Run the minimal 5-tool MCP server over stdio (<2,000 schema tokens)")
 
     return p
 
@@ -985,9 +989,17 @@ def main() -> None:
             d_params = {"window": args.window}
         elif op_name == "launch":
             d_params = {"target": args.target}
+        elif op_name == "clipboard-secret":
+            op_name = "clipboard_secret"
+            d_params = {"text": args.text}
 
         res = _desktop_exec(op_name, d_params)
         sys.exit(_print_desktop_result(op_name, res, args.as_json))
+
+    if args.cmd == "mcp":
+        from snaptab.mcp_server import serve_stdio
+
+        sys.exit(serve_stdio())
 
     if args.cmd == "doctor":
         daemon = _is_running(DEFAULT_PORT)
@@ -999,7 +1011,7 @@ def main() -> None:
         if args.as_json:
             reach_data = run_reach(["doctor"]) if is_reach_installed() else {"ok": False, "installed": False}
             print(
-                json.dumps(
+                _dump_json(
                     {
                         "ok": True,
                         "extension_bridge": bridge or {"connected": False},
@@ -1009,8 +1021,7 @@ def main() -> None:
                         "daemon": daemon or {"running": False, "port": DEFAULT_PORT},
                         "attached_cdp": attached or {"running": False, "port": DEFAULT_ATTACH_PORT},
                         "agent_reach": reach_data,
-                    },
-                    ensure_ascii=False,
+                    }
                 )
             )
             sys.exit(0)
@@ -1054,7 +1065,7 @@ def main() -> None:
             res = search_native(channel, query, limit=args.limit)
             if res.get("ok") or channel != "web":
                 if args.as_json:
-                    print(json.dumps(res, ensure_ascii=False))
+                    print(_dump_json(res))
                 else:
                     out = format_native_search(res, max_chars=args.max_chars)
                     print(out, file=sys.stdout if res.get("ok") else sys.stderr)
@@ -1063,7 +1074,7 @@ def main() -> None:
         if is_reach_installed():
             res = run_reach([channel, "search", query, "--limit", str(args.limit)])
             if args.as_json:
-                print(json.dumps(res, ensure_ascii=False))
+                print(_dump_json(res))
             else:
                 out = format_reach_compact(res, max_chars=args.max_chars)
                 print(out, file=sys.stdout if res.get("ok") else sys.stderr)
@@ -1071,7 +1082,7 @@ def main() -> None:
 
         res = search_native("web", f"{channel} {query}" if channel != "web" else query, limit=args.limit)
         if args.as_json:
-            print(json.dumps(res, ensure_ascii=False))
+            print(_dump_json(res))
         else:
             out = format_native_search(res, max_chars=args.max_chars)
             print(out, file=sys.stdout if res.get("ok") else sys.stderr)
@@ -1083,7 +1094,7 @@ def main() -> None:
             r_args = r_args[1:]
         res = run_reach(r_args)
         if args.as_json:
-            print(json.dumps(res, ensure_ascii=False))
+            print(_dump_json(res))
         else:
             print(format_reach_compact(res, max_chars=args.max_chars))
         sys.exit(0 if res.get("ok") else 1)
@@ -1120,7 +1131,7 @@ def main() -> None:
                 fresh = get_fresh_cached(f"read:{norm_url}", ttl_seconds=60.0)
                 if fresh:
                     if args.as_json:
-                        print(json.dumps({"ok": True, **fresh}, ensure_ascii=False))
+                        print(_dump_json({"ok": True, **fresh}))
                     else:
                         hdr = f"[{fresh.get('source', 'cache')}] {fresh.get('title', '')} | {fresh.get('url', norm_url)}"
                         print(f"{hdr}\n---\n{fresh['text']}")
@@ -1128,12 +1139,13 @@ def main() -> None:
             native_res = read_url_native(args.url, subtitles=bool(args.subtitles))
             if native_res.get("ok"):
                 if args.as_json:
-                    print(json.dumps(native_res, ensure_ascii=False))
+                    print(_dump_json(native_res))
                 else:
                     if args.grep:
                         print(format_native_read(native_res, max_chars=args.max_chars, grep=args.grep, context=args.context))
                     else:
                         from snaptab.cache import check_or_store
+                        from snaptab.security import spotlight_untrusted
 
                         hdr = f"[{native_res.get('source', 'web')}] {native_res.get('title', '')} | {native_res.get('url', '')}"
                         cached = check_or_store(
@@ -1147,12 +1159,15 @@ def main() -> None:
                                 "source": native_res.get("source", "web"),
                             },
                         )
-                        print(f"{hdr}\n---\n{cached['text']}")
+                        body_out = cached["text"]
+                        if not cached.get("unchanged"):
+                            body_out = spotlight_untrusted(body_out, url=str(native_res.get("url") or args.url))
+                        print(f"{hdr}\n---\n{body_out}")
                 sys.exit(0)
             if native_res.get("blocked") or args.subtitles:
                 # Respect anti-bot gates and fail loudly when explicit --subtitles cannot be fulfilled.
                 if args.as_json:
-                    print(json.dumps(native_res, ensure_ascii=False))
+                    print(_dump_json(native_res))
                 else:
                     print(format_native_read(native_res, max_chars=args.max_chars), file=sys.stderr)
                 sys.exit(1)
@@ -1164,7 +1179,7 @@ def main() -> None:
                 reach_res = run_reach(["read", args.url])
                 if reach_res.get("ok"):
                     if args.as_json:
-                        print(json.dumps(reach_res, ensure_ascii=False))
+                        print(_dump_json(reach_res))
                     else:
                         txt = format_reach_compact(reach_res, max_chars=args.max_chars * 2)
                         if args.grep:
@@ -1254,6 +1269,44 @@ def main() -> None:
                 err_res = {"ok": False, "failed_step": idx, "step": step, **last_res}
                 sys.exit(_print_result("run", err_res, args.as_json))
         sys.exit(_print_result("run", {"ok": True, "steps_completed": completed, "last": last_res}, args.as_json))
+
+    # Trace-JIT Macro Runner: automatically engage when a macro uses `intent` (4-shape PIC) or `assert` post-condition guards
+    if (
+        args.cmd == "macro"
+        and args.macro_cmd == "run"
+        and mixed_steps is not None
+        and any(isinstance(s, dict) and (s.get("intent") or s.get("assert")) for s in mixed_steps)
+    ):
+        from snaptab.macros import run_macro_trace_jit
+
+        if not use_extension_bridge:
+            if is_attach and not args.cdp:
+                print("ERROR: SnapTab Bridge extension is not connected.", file=sys.stderr)
+                sys.exit(1)
+            _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=_resolve_cdp())
+
+        def _jit_dispatch(sop: str, sparams: dict[str, Any]) -> dict[str, Any]:
+            if use_extension_bridge:
+                return _post(DEFAULT_BRIDGE_HTTP_PORT, sop, sparams, browser=args.attach_browser)
+            return _post(port, sop, sparams)
+
+        jit_res = run_macro_trace_jit(
+            mixed_steps,
+            _jit_dispatch,
+            current_url_fn=lambda: str(_jit_dispatch("ping", {}).get("url") or ""),
+        )
+        sys.exit(_print_result("run", jit_res, args.as_json))
+
+    # Daemon-only Tier-1 Shadow API and Tier-3 Vision Crop CLI commands
+    if args.cmd in ("shadow-apis", "shadow-replay", "vision-crop"):
+        _ensure_daemon(port, args.profile, args.headed, args.channel, cdp_url=_resolve_cdp())
+        if args.cmd == "shadow-apis":
+            res = _post(port, "shadow_apis", {"domain": args.domain})
+        elif args.cmd == "shadow-replay":
+            res = _post(port, "shadow_replay", {"key": args.key, "body": args.body})
+        else:
+            res = _post(port, "vision_crop", {"selector": args.selector, "path": args.path, "max_edge": args.max_edge})
+        sys.exit(_print_result(args.cmd.replace("-", "_"), res, args.as_json))
 
     if not use_extension_bridge:
         if is_attach and not args.cdp:

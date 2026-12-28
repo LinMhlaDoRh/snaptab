@@ -16,26 +16,32 @@ DEFAULT_PROFILE = os.environ.get("SNAPTAB_PROFILE", "default")
 
 STATE_DIR = Path.home() / ".snaptab"
 AUTH_TOKEN_PATH = STATE_DIR / "auth.token"
+PINNED_EXTENSION_ID = os.environ.get("SNAPTAB_EXTENSION_ID", "hoahpellelagommhpigdiijbhmekbiod")
+NATIVE_HOST_NAME = "com.snaptab.bridge"
 BUNDLED_EXTENSION_DIR = Path(__file__).resolve().parent / "extension"
 BUNDLED_SKILL_DIR = Path(__file__).resolve().parent / "skill"
 USER_EXTENSION_DIR = STATE_DIR / "extension"
 EXTENSION_DIR = USER_EXTENSION_DIR if (USER_EXTENSION_DIR / "manifest.json").is_file() else BUNDLED_EXTENSION_DIR
 
+_TOKEN_HARDENED = False
+
 
 def get_auth_token() -> str:
-    """Return (or lazily generate) the per-user local HTTP daemon auth token."""
+    """Return (or atomically generate with protected ACL) the per-user local HTTP daemon auth token."""
+    global _TOKEN_HARDENED
+    from snaptab.win_security import harden_file_dacl, write_protected_file
+
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     if AUTH_TOKEN_PATH.is_file():
         tok = AUTH_TOKEN_PATH.read_text(encoding="utf-8").strip()
         if tok:
+            if not _TOKEN_HARDENED:
+                harden_file_dacl(AUTH_TOKEN_PATH)
+                _TOKEN_HARDENED = True
             return tok
     tok = secrets.token_hex(24)
-    AUTH_TOKEN_PATH.write_text(tok, encoding="utf-8")
-    if os.name != "nt":
-        try:
-            os.chmod(AUTH_TOKEN_PATH, 0o600)
-        except OSError:
-            pass
+    write_protected_file(AUTH_TOKEN_PATH, tok)
+    _TOKEN_HARDENED = True
     return tok
 
 
