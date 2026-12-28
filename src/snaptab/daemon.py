@@ -17,6 +17,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, Playwright, sync_
 
 from snaptab.config import STATE_DIR, validate_local_request
 from snaptab.dom import (
+    DISMISS_COOKIES_JS,
     FORMS_JS,
     GREP_JS,
     SETTLE_JS,
@@ -444,6 +445,35 @@ class BrowserController:
             expr = params["js"]
             res = self.page.evaluate(expr)
             return {"ok": True, "result": res}
+
+        if op == "dismiss_cookies":
+            cached_sels = params.get("cached_selectors") or []
+            res = self.page.evaluate(DISMISS_COOKIES_JS, {"cachedSelectors": cached_sels})
+            return res if isinstance(res, dict) else {"ok": False, "error": "dismiss_cookies failed"}
+
+        if op == "inspect_target":
+            target = params.get("ref") if params.get("ref") is not None else params.get("target")
+            if target is None:
+                return {"ok": False, "error": "Missing target to inspect"}
+            try:
+                loc = self._resolve_locator(target)
+                meta = loc.evaluate(
+                    """(el) => ({
+                      tag: (el.tagName || '').toLowerCase(),
+                      id: el.id || '',
+                      testid: el.getAttribute('data-testid') || el.getAttribute('data-test') || '',
+                      name: el.getAttribute('name') || '',
+                      aria_label: el.getAttribute('aria-label') || el.getAttribute('title') || '',
+                      placeholder: el.getAttribute('placeholder') || '',
+                      role: el.getAttribute('role') || '',
+                      label: String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 60),
+                      is_password: (el.getAttribute('type') || '').toLowerCase() === 'password',
+                    })""",
+                    timeout=3000,
+                )
+                return {"ok": True, "url": self.page.url, "meta": meta}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "url": self.page.url}
 
         if op == "upload":
             file_path = str(Path(params["path"]).expanduser().resolve())

@@ -52,7 +52,13 @@ COMMON_CLI_TOOLS = [
 _PS_UIA_PREAMBLE = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-Add-Type @"
+$stDllDir = Join-Path $env:USERPROFILE ".snaptab"
+if (-not (Test-Path $stDllDir)) { New-Item -ItemType Directory -Path $stDllDir -Force | Out-Null }
+$stDll = Join-Path $stDllDir "SnapTabWin32_v1.dll"
+if (Test-Path $stDll) {
+    Add-Type -Path $stDll
+} else {
+    $stSrc = @"
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -213,6 +219,13 @@ public class SnapTabWin32 {
     }
 }
 "@
+    try {
+        Add-Type -TypeDefinition $stSrc -OutputAssembly $stDll -OutputType Library
+        Add-Type -Path $stDll
+    } catch {
+        Add-Type -TypeDefinition $stSrc
+    }
+}
 """
 
 
@@ -628,13 +641,47 @@ if ($q) {{
     }}
 }}
 
-$wantedTypes = @("Button","Edit","ComboBox","CheckBox","RadioButton","MenuItem","TabItem","ListItem","Hyperlink","TreeItem","Document","Slider")
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 $shortMap = @{{
     Button="btn"; Edit="edit"; ComboBox="sel"; CheckBox="chk"; RadioButton="radio";
     MenuItem="menu"; TabItem="tab"; ListItem="item"; Hyperlink="link"; TreeItem="tree";
     Document="doc"; Slider="slider"
 }}
-$all = $targetEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+$ctConds = @(
+    [System.Windows.Automation.ControlType]::Button,
+    [System.Windows.Automation.ControlType]::Edit,
+    [System.Windows.Automation.ControlType]::ComboBox,
+    [System.Windows.Automation.ControlType]::CheckBox,
+    [System.Windows.Automation.ControlType]::RadioButton,
+    [System.Windows.Automation.ControlType]::MenuItem,
+    [System.Windows.Automation.ControlType]::TabItem,
+    [System.Windows.Automation.ControlType]::ListItem,
+    [System.Windows.Automation.ControlType]::Hyperlink,
+    [System.Windows.Automation.ControlType]::TreeItem,
+    [System.Windows.Automation.ControlType]::Document,
+    [System.Windows.Automation.ControlType]::Slider
+) | ForEach-Object {{ New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $_) }}
+$orCond = New-Object System.Windows.Automation.OrCondition($ctConds)
+$visCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false)
+$findCond = New-Object System.Windows.Automation.AndCondition($orCond, $visCond)
+
+$cr = New-Object System.Windows.Automation.CacheRequest
+$cr.TreeScope = [System.Windows.Automation.TreeScope]::Element
+$cr.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
+$cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+$cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+$cr.Add([System.Windows.Automation.ValuePattern]::Pattern)
+$cr.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
+
+$scope = $cr.Activate()
+try {{
+    $all = $targetEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $findCond)
+}} finally {{
+    $scope.Dispose()
+}}
 $items = @()
 $total = 0
 $ref = 0
@@ -642,28 +689,27 @@ $count = $all.Count
 for ($i = 0; $i -lt $count; $i++) {{
     $el = $all.Item($i)
     try {{
-        if ($el.Current.IsOffscreen) {{ continue }}
-        $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
-        if ($wantedTypes -notcontains $ct) {{ continue }}
+        $ct = $el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+        $tag = $shortMap[$ct]
+        if (-not $tag) {{ continue }}
         $total++
         if ($items.Count -ge $limit) {{ continue }}
-        $tag = $shortMap[$ct]
         if ($only -eq "buttons" -and $tag -notin @("btn","menu","tab")) {{ continue }}
         if ($only -eq "inputs" -and $tag -notin @("edit","sel","chk","radio","doc")) {{ continue }}
         if ($only -eq "menus" -and $tag -ne "menu") {{ continue }}
-        $name = ($el.Current.Name -replace '\s+', ' ').Trim()
-        $aid = ($el.Current.AutomationId -replace '\s+', ' ').Trim()
+        $name = ($el.Cached.Name -replace '\s+', ' ').Trim()
+        $aid = ($el.Cached.AutomationId -replace '\s+', ' ').Trim()
         $val = ""
         $vp = $null
-        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
-            try {{ $val = ($vp.Current.Value -replace '\s+', ' ').Trim() }} catch {{}}
+        if ($el.TryGetCachedPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
+            try {{ $val = ($vp.Cached.Value -replace '\s+', ' ').Trim() }} catch {{}}
         }}
         if (-not $name -and -not $aid -and $tag -notin @("edit","doc","sel")) {{ continue }}
         if ($matchQ) {{
             $hay = "$name $aid $val $tag".ToLower()
             if (-not $hay.Contains($matchQ)) {{ continue }}
         }}
-        $rect = $el.Current.BoundingRectangle
+        $rect = $el.Cached.BoundingRectangle
         if ($rect.Width -lt 2 -or $rect.Height -lt 2) {{ continue }}
         $ref++
         $cx = [int]($rect.Left + $rect.Width / 2)
@@ -680,10 +726,11 @@ for ($i = 0; $i -lt $count; $i++) {{
         if ($val) {{
             $item["value"] = if ($val.Length -gt 40) {{ $val.Substring(0, 39) + "…" }} else {{ $val }}
         }}
-        if (-not $el.Current.IsEnabled) {{ $item["disabled"] = $true }}
+        if (-not $el.Cached.IsEnabled) {{ $item["disabled"] = $true }}
         $items += $item
     }} catch {{ continue }}
 }}
+$sw.Stop()
 
 [ordered]@{{
     ok = $true
@@ -691,6 +738,7 @@ for ($i = 0; $i -lt $count; $i++) {{
     url = "app://$winProc (pid=$winPid)"
     pid = $winPid
     proc = $winProc
+    uia_ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
     total_found = $total
     shown = $items.Count
     items = $items

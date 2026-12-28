@@ -57,7 +57,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.6.0" }));
+    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.7.0" }));
   };
 
   ws.onmessage = async (event) => {
@@ -915,6 +915,104 @@ function pageSettle(opts) {
   });
 }
 
+function pageDismissCookies(opts) {
+  const cachedSelectors = Array.isArray(opts && opts.cachedSelectors) ? opts.cachedSelectors : [];
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 4 && r.height >= 4;
+  };
+  const durableSel = (el) => {
+    const tid = el.getAttribute("data-testid") || el.getAttribute("data-test") || "";
+    if (tid) return `[data-testid="${tid.replace(/"/g, '\\"')}"]`;
+    if (el.id && !/^\d+$/.test(el.id)) return `#${CSS.escape(el.id)}`;
+    const aria = el.getAttribute("aria-label") || "";
+    if (aria) return `${el.tagName.toLowerCase()}[aria-label="${aria.replace(/"/g, '\\"')}"]`;
+    const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    return txt ? `text=${txt.slice(0, 50)}` : "";
+  };
+  for (const sel of cachedSelectors) {
+    let el = null;
+    try {
+      if (sel.startsWith("text=")) {
+        const needle = sel.slice(5).toLowerCase();
+        el = Array.from(document.querySelectorAll('button, a, [role="button"]')).find(
+          (c) => isVisible(c) && (c.innerText || c.textContent || "").trim().toLowerCase().includes(needle)
+        );
+      } else el = document.querySelector(sel);
+    } catch (_) { el = null; }
+    if (el && isVisible(el)) {
+      el.click();
+      return { ok: true, dismissed: true, from_cache: true, selector: sel, url: location.href };
+    }
+  }
+  const containerSel = [
+    '[id*="cookie" i]', '[class*="cookie" i]', '[id*="consent" i]', '[class*="consent" i]',
+    '[id*="gdpr" i]', '[class*="gdpr" i]', '[id*="onetrust" i]', '[aria-label*="cookie" i]',
+    '[aria-label*="consent" i]', "dialog[open]", '[role="dialog"]', '[role="alertdialog"]',
+  ].join(",");
+  const cookieHintRe = /(cookie|consent|gdpr|privacy|tracking|we use cookies)/i;
+  const rejectRe = /^(reject all|decline all|decline|reject|refuse all|only necessary|necessary only|essential only)$/i;
+  const acceptRe = /^(accept all|accept cookies|accept|allow all|i agree|agree|got it|ok|continue)$/i;
+  const containers = Array.from(document.querySelectorAll(containerSel)).filter((c) => {
+    if (!isVisible(c)) return false;
+    const txt = (c.innerText || c.textContent || "").slice(0, 1200);
+    return cookieHintRe.test(txt) || cookieHintRe.test(c.id || "") || cookieHintRe.test(String(c.className || ""));
+  });
+  let bestBtn = null;
+  let bestScore = 0;
+  for (const box of containers) {
+    for (const btn of box.querySelectorAll('button, a[role="button"], [role="button"], input[type="button"], input[type="submit"]')) {
+      if (!isVisible(btn)) continue;
+      const label = (btn.innerText || btn.textContent || btn.getAttribute("aria-label") || btn.value || "").replace(/\s+/g, " ").trim();
+      if (!label || label.length > 40) continue;
+      let score = 0;
+      if (rejectRe.test(label)) score = 10;
+      else if (acceptRe.test(label)) score = 8;
+      if (score > bestScore) { bestScore = score; bestBtn = btn; }
+    }
+  }
+  if (!bestBtn) return { ok: true, dismissed: false, url: location.href };
+  const sel = durableSel(bestBtn);
+  const label = (bestBtn.innerText || bestBtn.textContent || bestBtn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+  bestBtn.click();
+  return { ok: true, dismissed: !isVisible(bestBtn), clicked: true, label, selector: sel, url: location.href };
+}
+
+function pageInspectTarget(target) {
+  let s = String(target == null ? "" : target).trim();
+  if (s.startsWith("@")) s = s.slice(1);
+  let el = null;
+  if (/^\d+$/.test(s)) el = document.querySelector(`[data-st-ref="${s}"]`);
+  else if (s.startsWith("text=")) {
+    const needle = s.slice(5).toLowerCase();
+    for (const cand of document.querySelectorAll("a, button, [role='button'], [role='link'], input, label, span, div")) {
+      const t = (cand.innerText || cand.textContent || "").trim().toLowerCase();
+      if (t && t.includes(needle)) { el = cand; break; }
+    }
+  } else if (s) {
+    try { el = document.querySelector(s); } catch (_) { el = null; }
+  }
+  if (!el) return { ok: false, error: `Element not found: ${target}` };
+  return {
+    ok: true,
+    url: location.href,
+    meta: {
+      tag: (el.tagName || "").toLowerCase(),
+      id: el.id || "",
+      testid: el.getAttribute("data-testid") || el.getAttribute("data-test") || "",
+      name: el.getAttribute("name") || "",
+      aria_label: el.getAttribute("aria-label") || el.getAttribute("title") || "",
+      placeholder: el.getAttribute("placeholder") || "",
+      role: el.getAttribute("role") || "",
+      label: String(el.innerText || el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 60),
+      is_password: (el.getAttribute("type") || "").toLowerCase() === "password",
+    },
+  };
+}
+
 function pageEval(expr) {
   try {
     const val = (0, eval)(expr);
@@ -1293,6 +1391,17 @@ async function handleCommand(op, params) {
   if (op === "eval") {
     const tab = await resolveTab(null, true);
     return await execInTab(tab.id, pageEval, [params.js], "MAIN");
+  }
+
+  if (op === "inspect_target") {
+    const tab = await resolveTab(null, true);
+    const target = params.ref != null ? params.ref : params.target;
+    return await execInTab(tab.id, pageInspectTarget, [target], "ISOLATED");
+  }
+
+  if (op === "dismiss_cookies") {
+    const tab = await resolveTab(null, true);
+    return await execInTab(tab.id, pageDismissCookies, [{ cachedSelectors: params.cached_selectors || [] }], "ISOLATED");
   }
 
   if (op === "upload") {

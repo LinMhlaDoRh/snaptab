@@ -425,3 +425,226 @@ def test_playwright_live_all_6_blueprint_features() -> None:
     finally:
         run_cli("stop")
         srv.shutdown()
+
+
+def test_action_cache_url_normalization_and_password_safety(tmp_path: Path, monkeypatch) -> None:
+    from snaptab import action_cache
+
+    monkeypatch.setattr(action_cache, "ACTION_CACHE_PATH", tmp_path / "action_cache.json")
+    assert action_cache.normalize_url_pattern("https://github.com/org/repo/issues/12345?tab=1") == "github.com/org/repo/issues/{id}"
+
+    # Password value must never be stored in action_cache.json
+    entry = action_cache.record_action(
+        "https://example.com/login",
+        "enter-password",
+        "fill",
+        ['input[name="pw"]'],
+        meta={"tag": "input", "name": "pw", "is_password": True},
+        params={"text": "TOP_SECRET_999"},
+    )
+    assert "text" not in entry["params"]
+    raw_disk = (tmp_path / "action_cache.json").read_text(encoding="utf-8")
+    assert "TOP_SECRET_999" not in raw_disk
+
+
+def test_playwright_live_action_cache_replay_and_self_heal() -> None:
+    """Real Playwright E2E: record via --cache-as, 0-token replay hit, mutate DOM to break selector, auto self-heal, then warm hit on healed selector."""
+    html_v1 = b"""<!doctype html>
+    <html><head><title>Action Cache Live</title></head>
+    <body>
+      <main>
+        <input id="q-old" name="query" placeholder="Search catalog">
+        <button id="btn-old-v1" data-testid="checkout-v1" type="button" onclick="document.getElementById('status').textContent='V1_CLICKED:'+document.getElementById('q-old').value">Complete Checkout</button>
+        <div id="status">IDLE</div>
+      </main>
+    </body></html>"""
+
+    # Simulated site redesign: old #btn-old-v1 and data-testid="checkout-v1" are GONE, replaced by #btn-new-v2!
+    html_v2 = b"""<!doctype html>
+    <html><head><title>Action Cache Live</title></head>
+    <body>
+      <main>
+        <input id="q-new" name="query" placeholder="Search catalog">
+        <button id="btn-new-v2" data-testid="checkout-v2" type="button" onclick="document.getElementById('status').textContent='V2_HEALED:'+document.getElementById('q-new').value">Complete Checkout</button>
+        <div id="status">IDLE</div>
+      </main>
+    </body></html>"""
+
+    state = {"version": 1}
+
+    class CacheHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = html_v1 if state["version"] == 1 else html_v2
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), CacheHandler)
+    http_port = srv.server_address[1]
+    dport = str(_free_port())
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    intent_click = f"audit-checkout-{http_port}"
+    intent_fill = f"audit-search-{http_port}"
+
+    def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "snaptab.cli", "--port", dport, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+
+    try:
+        r_open = run_cli("open", f"http://127.0.0.1:{http_port}/order/101")
+        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr:
+            pytest.skip("Playwright browser binary not installed in this environment")
+        assert r_open.returncode == 0, r_open.stderr
+
+        # 1. Cold run: snap -> fill & click by @ref with --cache-as
+        r_snap = run_cli("--json", "snap")
+        assert r_snap.returncode == 0
+        r_fill = run_cli("--json", "fill", "1", "laptop", "--cache-as", intent_fill)
+        assert r_fill.returncode == 0, r_fill.stderr
+        assert json.loads(r_fill.stdout).get("cached_as") == intent_fill
+
+        r_click = run_cli("--json", "click", "2", "--cache-as", intent_click)
+        assert r_click.returncode == 0, r_click.stderr
+        assert json.loads(r_click.stdout).get("cached_as") == intent_click
+
+        # 2. Warm 0-token replay on a DIFFERENT order ID (/order/202 -> normalized to /order/{id}) without snap!
+        assert run_cli("open", f"http://127.0.0.1:{http_port}/order/202").returncode == 0
+        r_rep_fill = run_cli("--json", "replay", intent_fill, "--text", "keyboard")
+        assert r_rep_fill.returncode == 0, r_rep_fill.stderr
+        assert json.loads(r_rep_fill.stdout).get("cache_hit") is True
+
+        r_rep_click = run_cli("--json", "replay", intent_click)
+        assert r_rep_click.returncode == 0, r_rep_click.stderr
+        rep_click_data = json.loads(r_rep_click.stdout)
+        assert rep_click_data.get("cache_hit") is True
+        assert rep_click_data.get("healed") is not True
+        assert run_cli("eval", "document.getElementById('status').textContent").stdout.strip() == "V1_CLICKED:keyboard"
+
+        # 3. Simulate DOM redesign (v2): break old #btn-old-v1 and data-testid="checkout-v1"
+        state["version"] = 2
+        assert run_cli("open", f"http://127.0.0.1:{http_port}/order/303").returncode == 0
+        # Force cache entry to ONLY have the broken #btn-old-v1 selector so self-healing MUST fire
+        from snaptab import action_cache
+        store = action_cache._load_store()
+        for k, v in store.items():
+            if v.get("intent") == intent_click:
+                v["selectors"] = ["#btn-old-v1", '[data-testid="checkout-v1"]']
+        action_cache._save_store(store)
+
+        assert run_cli("replay", intent_fill, "--text", "monitor").returncode == 0
+        r_heal = run_cli("--json", "replay", intent_click)
+        assert r_heal.returncode == 0, r_heal.stderr
+        heal_data = json.loads(r_heal.stdout)
+        assert heal_data.get("cache_hit") is True
+        assert heal_data.get("healed") is True
+        assert "checkout-v2" in (heal_data.get("healed_selector") or "")
+        assert run_cli("eval", "document.getElementById('status').textContent").stdout.strip() == "V2_HEALED:monitor"
+
+        # 4. Subsequent replay hits the newly healed selector directly (healed not set)
+        r_warm2 = run_cli("--json", "replay", intent_click)
+        assert r_warm2.returncode == 0
+        warm2 = json.loads(r_warm2.stdout)
+        assert warm2.get("cache_hit") is True
+        assert warm2.get("healed") is not True
+        assert "checkout-v2" in (warm2.get("selector_used") or "")
+    finally:
+        run_cli("cache", "clear", "--intent", intent_click)
+        run_cli("cache", "clear", "--intent", intent_fill)
+        run_cli("stop")
+        srv.shutdown()
+
+
+def test_playwright_live_cookie_dismiss_and_domain_cache() -> None:
+    """Real Playwright E2E: cookie banner hijacks snap -> dismiss-cookies removes it & caches per domain -> repeat hits cache."""
+    html = b"""<!doctype html>
+    <html><head><title>Cookie Banner Lab</title></head>
+    <body>
+      <main>
+        <button id="real-action" type="button">Open Dashboard</button>
+      </main>
+      <div id="cookie-consent-banner" role="dialog" style="width:420px;height:180px;display:block">
+        <p>We use cookies and tracking technologies to improve your experience.</p>
+        <button id="ck-prefs" type="button">Manage Preferences</button>
+        <button id="ck-vendors" type="button">View 120 Vendors</button>
+        <button id="ck-policy" type="button">Cookie Policy</button>
+        <button id="ck-reject" data-testid="reject-cookies-btn" type="button" onclick="document.getElementById('cookie-consent-banner').remove()">Reject All</button>
+        <button id="ck-accept" type="button" onclick="document.getElementById('cookie-consent-banner').remove()">Accept All</button>
+      </div>
+    </body></html>"""
+
+    class CookieHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), CookieHandler)
+    http_port = srv.server_address[1]
+    dport = str(_free_port())
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "snaptab.cli", "--port", dport, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+
+    try:
+        r_open = run_cli("open", f"http://127.0.0.1:{http_port}/")
+        if r_open.returncode != 0 and "Executable doesn't exist" in r_open.stderr:
+            pytest.skip("Playwright browser binary not installed in this environment")
+        assert r_open.returncode == 0
+
+        # BEFORE dismiss-cookies: snap is hijacked by the 5-button cookie modal
+        r_before = run_cli("snap")
+        assert r_before.returncode == 0
+        assert "Reject All" in r_before.stdout
+        assert "Open Dashboard" not in r_before.stdout
+
+        # Dismiss cookies (prefers Reject All) and caches durable selector per domain
+        r_dc1 = run_cli("--json", "dismiss-cookies")
+        assert r_dc1.returncode == 0
+        dc1 = json.loads(r_dc1.stdout)
+        assert dc1["dismissed"] is True
+        assert dc1.get("label") == "Reject All"
+
+        # AFTER dismiss-cookies: snap sees real content with fewer chars/tokens
+        r_after = run_cli("snap")
+        assert r_after.returncode == 0
+        assert "Open Dashboard" in r_after.stdout
+        assert len(r_after.stdout) < len(r_before.stdout)
+
+        # Second visit to same domain hits cached per-domain selector (from_cache=True)
+        assert run_cli("open", f"http://127.0.0.1:{http_port}/page2").returncode == 0
+        r_dc2 = run_cli("--json", "dismiss-cookies")
+        assert r_dc2.returncode == 0
+        dc2 = json.loads(r_dc2.stdout)
+        assert dc2["dismissed"] is True
+        assert dc2.get("from_cache") is True
+    finally:
+        run_cli("cache", "clear", "--intent", "__cookie_dismiss__")
+        run_cli("stop")
+        srv.shutdown()

@@ -34,7 +34,7 @@ Most browser MCP servers and computer-use vision agents burn through your contex
 | Vision / Computer-Use Screenshot Loops | ~18,000–32,000 tokens | Rarely | Yes (fragile pixels) | Automation bar |
 | Raw HTML / MCP Server (35+ Tool Schemas) | ~5,000–12,000 tokens | Rarely | Separate MCP server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab v0.6** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
+| **SnapTab v0.7** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
 
 ### See the Difference (~35 tokens instead of a 2,000-token screenshot)
 
@@ -53,18 +53,29 @@ DIFF +2 (unchanged=4) | LinMhlaDoRh/snaptab | github.com/LinMhlaDoRh/snaptab
 [6] btn "Copy url to clipboard"
 ```
 
-### Live Verified Benchmarks (`v0.6.0`)
+### Live Verified Benchmarks (`v0.7.0`)
 
-Measured live on real sites and real CLI/daemon runs via [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) (reproduce anytime with `uv run python benchmarks/run_benchmarks.py`; token estimates use `~chars/4`):
+Measured live on real sites, live browser tabs, and live Windows UIA apps via [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) (reproduce anytime with `uv run python benchmarks/run_benchmarks.py`; token estimates use `~chars/4`):
+
+#### 1. Single-Page Compression vs. Raw HTML
 
 | Live Target | Raw HTML | `snap --detail minimal` | `snap --viewport-only` | `snap --since <seq>` (Delta) |
 |---|---|---|---|---|
-| **Hacker News** (`news.ycombinator.com`) | 32,703 chars (~8,176 tok) | **60 chars (~15 tok, -99.82%)** | **1,347 chars (~337 tok, -95.88%)** | **115 chars (~29 tok, -99.65%)** |
-| **Wikipedia** (`Python`) | 1,293,674 chars (~323,419 tok) | **1,153 chars (~289 tok, -99.91%)** | **1,792 chars (~448 tok, -99.86%)** | **178 chars (~45 tok, -99.99%)** |
-| **GitHub** (`LinMhlaDoRh/snaptab`) | 335,221 chars (~83,806 tok) | **623 chars (~156 tok, -99.81%)** | **1,541 chars (~386 tok, -99.54%)** | **166 chars (~42 tok, -99.95%)** |
+| **Hacker News** (`news.ycombinator.com`) | 32,742 chars (~8,186 tok) | **60 chars (~15 tok, -99.82%)** · 385 ms | **1,349 chars (~338 tok, -95.87%)** · 308 ms | **115 chars (~29 tok, -99.65%)** · 477 ms |
+| **Wikipedia** (`Python`) | 1,209,672 chars (~302,418 tok) | **1,153 chars (~289 tok, -99.90%)** · 309 ms | **1,658 chars (~415 tok, -99.86%)** · 357 ms | **178 chars (~45 tok, -99.99%)** · 529 ms |
+| **GitHub** (`LinMhlaDoRh/snaptab`) | 350,555 chars (~87,639 tok) | **623 chars (~156 tok, -99.82%)** · 415 ms | **1,373 chars (~344 tok, -99.61%)** · 321 ms | **166 chars (~42 tok, -99.95%)** · 378 ms |
 
-- **Tier-0 Zero-Browser Caching**: Live `snaptab read https://arxiv.org/abs/2303.08774` dropped from **1,812.6 ms / ~277 tok** to **455.4 ms / ~48 tok** (`UNCHANGED #...` TTL hit, **4.0× faster, -82.7% tokens**). Local SSR `__NEXT_DATA__` extraction completed in **67.7 ms** (0 browser RAM) and revalidated via `ETag` `304 Not Modified` in **55.9 ms** (0 body bytes).
-- **RoadRunner TOON Card Folding (25-product grid)**: Compressed `3,430` raw HTML chars (~858 tok) to `1,837` chars (~460 tok, **-46.4% vs raw HTML**) while retaining full per-card price/rating/stock metadata.
+#### 2. End-to-End Ability Workflows (Total Tokens Across Every Step)
+
+| Live Workflow | Steps Executed | Total Tokens Used | Total Wall Time |
+|---|---|---|---|
+| **Search on a browser** (Wikipedia) | `open` (17) → `snap --only inputs` (40) → `fill --submit --settle` (12) → `grep` (141) | **210 tok** | 4.2 s |
+| **Open a new tab & search** (Hacker News) | `newtab` (18) → `snap --detail minimal` (15) → `grep` (61) | **94 tok** | 2.6 s |
+| **Reuse an already-opened tab** | `tabs` (27) → `go wikipedia --snap` (133) → `snap --diff` (35) | **195 tok** | 2.1 s |
+| **Desktop open & traverse** (Windows Calculator) | `installed` (6) → `launch` (13) → `windows` (414) → `snap` (159) → `snap --diff` (20) → `close` (15) | **627 tok** *(0 screenshots)* | 14.4 s |
+| **Action Cache warm replay + self-heal** | Cold `snap`+`click --cache-as` (**61 tok**) → Warm `replay` (**32 tok**, -47.5%) → DOM redesign self-heal `replay` (**36 tok**, 0 LLM calls) | **32–36 tok** | 0.58 s (warm) |
+| **Tier-0 zero-browser read + TTL / `304`** | ArXiv `read` (**277 tok**, 646 ms) → TTL hit (**48 tok**, 367 ms) · SSR `__NEXT_DATA__` (**60 ms**) → `ETag 304` (**54 ms**, 0 body bytes) | **48 tok** (TTL) | 0.05–0.37 s |
+| **TOON 25-card grid folding** | 25 product cards: `3,430` raw HTML chars (~858 tok) → `1,837` chars (~460 tok, **-46.4%**) with per-card price/rating/stock | **460 tok** | 0.35 s |
 
 ---
 
@@ -170,7 +181,9 @@ snaptab --attach grep "invoice|total" --context 1  # In-browser line grep
 snaptab --attach forms                             # Structured form fields + select options
 snaptab --attach tables --max-rows 20              # Compact pipe-delimited tables
 snaptab --attach fill 1 "Deploy v2" --diff         # Fill + return only DOM diff
-snaptab --attach click 4 --diff                    # Click + return only DOM diff
+snaptab --attach click 4 --diff --cache-as checkout # Click + record durable selectors for 0-token replay
+snaptab --attach replay checkout                   # 0-token warm replay (auto-heals if DOM selectors drift)
+snaptab cache list                                 # List cached self-healing action intents
 snaptab --attach upload ./chart.png                # CSP-safe file upload (no OS file picker needed)
 ```
 

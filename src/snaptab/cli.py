@@ -534,6 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--settle", action="store_true", help="Wait for DOM mutations to settle (150ms idle) instead of fixed sleep")
     sp.add_argument("--diff", action="store_true", help="Return only changed elements after clicking")
     sp.add_argument("--snap", action="store_true", help="Return full compact snap after clicking")
+    sp.add_argument("--cache-as", default=None, help="Record durable selectors under this intent name for 0-token `snaptab replay`")
 
     sp = sub.add_parser("hover", help="Hover over element by @ref number or selector")
     sp.add_argument("target")
@@ -545,6 +546,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--settle", action="store_true", help="Wait for DOM mutations to settle after filling")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
+    sp.add_argument("--cache-as", default=None, help="Record durable selectors under this intent name for 0-token `snaptab replay`")
 
     sp = sub.add_parser("type", help="Type text keystroke-by-keystroke into a target or focused element")
     sp.add_argument("target", nargs="?", default=None, help="@ref or selector (omit to type into focused element)")
@@ -555,6 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--settle", action="store_true")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
+    sp.add_argument("--cache-as", default=None, help="Record durable selectors under this intent name for 0-token `snaptab replay`")
 
     sub.add_parser("back", help="Navigate back in tab history")
     sub.add_parser("forward", help="Navigate forward in tab history")
@@ -566,6 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--settle", action="store_true")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
+    sp.add_argument("--cache-as", default=None, help="Record durable selectors under this intent name for 0-token `snaptab replay`")
 
     sp = sub.add_parser("select", help="Select dropdown option by value")
     sp.add_argument("target")
@@ -573,6 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--settle", action="store_true")
     sp.add_argument("--diff", action="store_true")
     sp.add_argument("--snap", action="store_true")
+    sp.add_argument("--cache-as", default=None, help="Record durable selectors under this intent name for 0-token `snaptab replay`")
 
     sp = sub.add_parser("scroll", help="Scroll page")
     sp.add_argument("direction", nargs="?", default="down", choices=["down", "up", "top", "bottom"])
@@ -700,6 +705,25 @@ def build_parser() -> argparse.ArgumentParser:
     asp.add_argument("--remove", action="store_true", help="Remove the Startup shortcut")
     app_sub.add_parser("status", help="Check Windows UIA desktop daemon status")
     app_sub.add_parser("stop", help="Stop Windows UIA desktop daemon")
+
+    sp = sub.add_parser("replay", help="0-token warm replay of a cached action intent with automatic self-healing")
+    sp.add_argument("intent", help="Cached intent name (recorded via --cache-as)")
+    sp.add_argument("--text", default=None, help="Override text for cached fill/type actions")
+    sp.add_argument("--value", default=None, help="Override value for cached select actions")
+    sp.add_argument("--fallback", default=None, help="Optional fallback selector if cached selectors drifted")
+    sp.add_argument("--submit", action="store_true", help="Press Enter after fill/type")
+    sp.add_argument("--settle", action="store_true")
+    sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--snap", action="store_true")
+
+    sp = sub.add_parser("cache", help="Inspect or clear the automatic self-healing action cache")
+    cache_sub = sp.add_subparsers(dest="cache_cmd", required=True)
+    csp = cache_sub.add_parser("list", help="List cached action intents")
+    csp.add_argument("--match", default=None, help="Filter by URL or intent substring")
+    csp = cache_sub.add_parser("clear", help="Clear all or one cached action intent")
+    csp.add_argument("--intent", default=None, help="Clear only this intent name")
+
+    sub.add_parser("dismiss-cookies", help="Dismiss visible cookie/consent banner and cache winning selector per domain")
 
     sub.add_parser("doctor", help="Show unified status of browser bridge, desktop UIA, native web, and optional agent-reach")
 
@@ -832,6 +856,28 @@ def main() -> None:
                 print(f"  3. Click 'Load unpacked' -> paste this EXACT path into the Folder box: {res['extension_dir']}")
                 print("  4. Remove any older conflicting bridge extension on port 19226 if present.")
         sys.exit(0 if res.get("ok") else 1)
+
+    if args.cmd == "cache":
+        from snaptab.action_cache import clear_cached_actions, list_cached_actions
+
+        if args.cache_cmd == "list":
+            items = list_cached_actions(match=args.match)
+            if args.as_json:
+                print(json.dumps({"ok": True, "count": len(items), "actions": items}, ensure_ascii=False))
+            elif not items:
+                print("No cached actions.")
+            else:
+                for it in items:
+                    sels = ", ".join((it.get("selectors") or [])[:2])
+                    print(f"- {it['intent']} [{it['op']}] @ {it['url_pattern']} (hits={it.get('hits', 0)}, heals={it.get('heals', 0)}) -> {sels}")
+            sys.exit(0)
+        if args.cache_cmd == "clear":
+            removed = clear_cached_actions(intent=args.intent)
+            if args.as_json:
+                print(json.dumps({"ok": True, "removed": removed}))
+            else:
+                print(f"OK cleared {removed} cached action(s).")
+            sys.exit(0)
 
     if args.cmd == "macro" and args.macro_cmd != "run":
         from snaptab.macros import delete_macro, list_macros, load_macro, save_macro
@@ -1328,7 +1374,115 @@ def main() -> None:
     elif args.cmd == "screenshot":
         params = {"path": args.path, "full_page": args.full_page}
 
+    if args.cmd == "dismiss-cookies":
+        from snaptab.action_cache import bump_hit, lookup_action, record_action
+
+        def _send_b(op_name: str, op_params: dict[str, Any]) -> dict[str, Any]:
+            if use_extension_bridge:
+                return _post(DEFAULT_BRIDGE_HTTP_PORT, op_name, op_params, browser=args.attach_browser)
+            return _post(port, op_name, op_params)
+
+        cur_url = str(_send_b("ping", {}).get("url") or "")
+        cached_entry = lookup_action(cur_url, "__cookie_dismiss__")
+        cached_sels = (cached_entry or {}).get("selectors") or []
+        res_dc = _send_b("dismiss_cookies", {"cached_selectors": cached_sels})
+        # Strictly only learn from verified dismissals (never cache failed attempts)
+        if res_dc.get("ok") and res_dc.get("dismissed") and res_dc.get("selector"):
+            if res_dc.get("from_cache"):
+                bump_hit(cur_url, "__cookie_dismiss__")
+            else:
+                record_action(
+                    str(res_dc.get("url") or cur_url),
+                    "__cookie_dismiss__",
+                    "click",
+                    [str(res_dc["selector"])],
+                    meta={"tag": "button", "label": str(res_dc.get("label") or "")},
+                )
+        sys.exit(_print_result("dismiss_cookies", res_dc, args.as_json))
+
+    if args.cmd == "replay":
+        from snaptab.action_cache import (
+            bump_hit,
+            extract_durable_selectors,
+            find_self_heal_candidate,
+            lookup_action,
+        )
+
+        def _send_browser(op_name: str, op_params: dict[str, Any]) -> dict[str, Any]:
+            if use_extension_bridge:
+                return _post(DEFAULT_BRIDGE_HTTP_PORT, op_name, op_params, browser=args.attach_browser)
+            return _post(port, op_name, op_params)
+
+        ping_res = _send_browser("ping", {})
+        cur_url = str(ping_res.get("url") or "")
+        entry = lookup_action(cur_url, args.intent)
+        if not entry:
+            miss = {"ok": False, "cache_miss": True, "error": f"No cached action for intent '{args.intent}' on '{cur_url}'. Record once with --cache-as {args.intent}."}
+            sys.exit(_print_result("replay", miss, args.as_json))
+
+        op_cached = str(entry["op"])
+        base_params = dict(entry.get("params") or {})
+        if args.text is not None:
+            base_params["text"] = args.text
+        if args.value is not None:
+            base_params["value"] = args.value
+        if args.submit:
+            base_params["submit"] = True
+        if args.settle:
+            base_params["settle"] = True
+        if args.diff:
+            base_params["diff"] = True
+        if args.snap:
+            base_params["snap"] = True
+
+        # 1. Fast 0-token path: try cached durable selectors in order
+        for sel in entry.get("selectors") or []:
+            try_params = {**base_params, "target": sel, "timeout": 2500}
+            res_try = _send_browser(op_cached, try_params)
+            if res_try.get("ok"):
+                bump_hit(cur_url, args.intent)
+                res_try["cache_hit"] = True
+                res_try["selector_used"] = sel
+                sys.exit(_print_result("replay", res_try, args.as_json))
+
+        # 2. Automatic self-healing fallback
+        heal_target: str | None = args.fallback
+        if not heal_target:
+            snap_res = _send_browser("snap", {"all": True, "limit": 120})
+            if snap_res.get("ok"):
+                cand = find_self_heal_candidate(entry, snap_res.get("items") or [])
+                if cand is not None:
+                    heal_target = str(cand["ref"])
+
+        if heal_target:
+            insp = _send_browser("inspect_target", {"target": heal_target})
+            new_meta = insp.get("meta") if insp.get("ok") else None
+            new_sels = extract_durable_selectors(new_meta, fallback_target=heal_target)
+            res_heal = _send_browser(op_cached, {**base_params, "target": heal_target, "timeout": 5000})
+            if res_heal.get("ok"):
+                bump_hit(cur_url, args.intent, healed=True, new_selectors=new_sels or None, new_meta=new_meta)
+                res_heal["cache_hit"] = True
+                res_heal["healed"] = True
+                if new_sels:
+                    res_heal["healed_selector"] = new_sels[0]
+                sys.exit(_print_result("replay", res_heal, args.as_json))
+
+        fail_res = {
+            "ok": False,
+            "cache_miss": True,
+            "error": f"Cached action '{args.intent}' failed all selectors and could not auto-heal on '{cur_url}'.",
+        }
+        sys.exit(_print_result("replay", fail_res, args.as_json))
+
     op_to_send = "run" if args.cmd == "macro" else args.cmd
+    cache_as = getattr(args, "cache_as", None)
+    pre_inspect: dict[str, Any] | None = None
+    if cache_as and op_to_send in ("click", "fill", "type", "select", "press") and params.get("target") is not None:
+        if use_extension_bridge:
+            pre_inspect = _post(DEFAULT_BRIDGE_HTTP_PORT, "inspect_target", {"target": params["target"]}, browser=args.attach_browser)
+        else:
+            pre_inspect = _post(port, "inspect_target", {"target": params["target"]})
+
     if use_extension_bridge and os.name == "nt" and op_to_send in ("click", "fill", "type", "press"):
         params["preferTrusted"] = True
     if use_extension_bridge:
@@ -1340,6 +1494,19 @@ def main() -> None:
             res["trusted_key"] = t_key
     else:
         res = _post(port, op_to_send, params)
+
+    if cache_as and isinstance(res, dict) and res.get("ok"):
+        from snaptab.action_cache import extract_durable_selectors, record_action
+
+        meta = (pre_inspect or {}).get("meta") if (pre_inspect or {}).get("ok") else None
+        rec_url = str((pre_inspect or {}).get("url") or res.get("url") or "")
+        sels = extract_durable_selectors(meta, fallback_target=str(params.get("target") or ""))
+        if rec_url and sels:
+            rec_params = {k: v for k, v in params.items() if k in ("text", "value", "key", "submit", "clear")}
+            record_action(rec_url, cache_as, op_to_send, sels, meta=meta, params=rec_params)
+            res["cached_as"] = cache_as
+            res["cached_selectors"] = sels[:2]
+
     if op_to_send == "text" and isinstance(res, dict) and params.get("selector"):
         res["_selector"] = params["selector"]
     sys.exit(_print_result(op_to_send, res, args.as_json, full_urls=bool(getattr(args, "full", False))))

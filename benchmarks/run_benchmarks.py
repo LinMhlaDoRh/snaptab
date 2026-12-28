@@ -215,24 +215,169 @@ def bench_tier0_and_304() -> dict[str, Any]:
     return out
 
 
-def bench_desktop_uia() -> dict[str, Any]:
+def bench_desktop_traverse_and_open() -> dict[str, Any]:
+    """Live Windows UIA ability benchmark: discover -> launch calc -> windows -> snap -> click --diff -> close."""
     if os.name != "nt":
         return {"skipped": "Windows-only"}
-    rc1, ms1, out1, _ = _run_cli(["app", "snap", "explorer", "--limit", "20"])
-    rc2, ms2, out2, _ = _run_cli(["app", "snap", "explorer", "--limit", "20", "--diff"])
-    t1 = _est_tokens(out1)
-    t2 = _est_tokens(out2)
+
+    steps: list[dict[str, Any]] = []
+    total_toks = 0
+    total_ms = 0.0
+
+    def _rec(name: str, args: list[str]) -> tuple[int, str]:
+        nonlocal total_toks, total_ms
+        rc, ms, out, err = _run_cli(args)
+        toks = _est_tokens(out)
+        total_toks += toks
+        total_ms += ms
+        steps.append({
+            "step": name,
+            "rc": rc,
+            "ms": round(ms, 1),
+            "chars": len(out),
+            "est_tokens": toks,
+        })
+        return rc, out
+
+    _rec("app installed --match calc", ["app", "installed", "--match", "calc", "--limit", "5"])
+    _rec("app launch calc", ["app", "launch", "calc"])
+    time.sleep(1.5)
+    try:
+        _rec("app windows", ["app", "windows"])
+        rc_snap, snap_out = _rec("app snap Calculator --limit 25", ["app", "snap", "Calculator", "--limit", "25"])
+        # Click "Five" or "5" if present, else fall back to diffing snap
+        if rc_snap == 0 and ("Five" in snap_out or '"5"' in snap_out):
+            target = "Five" if "Five" in snap_out else "5"
+            _rec(f"app click {target} --window Calculator --diff", ["app", "click", target, "--window", "Calculator", "--diff"])
+        else:
+            _rec("app snap Calculator --diff", ["app", "snap", "Calculator", "--limit", "25", "--diff"])
+    finally:
+        _rec("app close Calculator", ["app", "close", "Calculator"])
+
     return {
-        "first_rc": rc1,
-        "first_ms": round(ms1, 1),
-        "first_chars": len(out1),
-        "first_est_tokens": t1,
-        "diff_rc": rc2,
-        "diff_ms": round(ms2, 1),
-        "diff_chars": len(out2),
-        "diff_est_tokens": t2,
-        "diff_reduction_pct": round((1 - t2 / t1) * 100, 2) if t1 else 0.0,
+        "steps": steps,
+        "total_ms": round(total_ms, 1),
+        "total_est_tokens": total_toks,
     }
+
+
+def bench_browser_search_newtab_and_reuse() -> dict[str, Any]:
+    """Live browser ability benchmarks: (1) search on open page, (2) open new tab & search, (3) reuse open tab via `go`."""
+    dport = str(_free_port())
+    workflows: dict[str, Any] = {}
+
+    def _run_wf(actions: list[tuple[str, list[str]]]) -> dict[str, Any]:
+        steps: list[dict[str, Any]] = []
+        tot_tok = 0
+        tot_ms = 0.0
+        for label, cmd in actions:
+            rc, ms, out, err = _run_cli(["--port", dport, *cmd])
+            tok = _est_tokens(out)
+            tot_tok += tok
+            tot_ms += ms
+            steps.append({"step": label, "rc": rc, "ms": round(ms, 1), "chars": len(out), "est_tokens": tok})
+        return {"steps": steps, "total_ms": round(tot_ms, 1), "total_est_tokens": tot_tok}
+
+    try:
+        # Warm daemon
+        _run_cli(["--port", dport, "open", "about:blank"])
+
+        # Workflow A: Search on a live browser page (Wikipedia)
+        workflows["search_on_browser"] = _run_wf([
+            ("open wikipedia", ["open", "https://en.wikipedia.org/wiki/Main_Page"]),
+            ("snap --only inputs", ["snap", "--only", "inputs", "--limit", "10"]),
+            ("fill search + submit", ["fill", 'input[name="search"]', "Playwright", "--submit", "--settle"]),
+            ("grep result", ["grep", "Playwright", "--max-matches", "5"]),
+        ])
+
+        # Workflow B: Open a new tab and search (Hacker News + grep)
+        workflows["newtab_and_search"] = _run_wf([
+            ("newtab hn", ["newtab", "https://news.ycombinator.com/"]),
+            ("snap --detail minimal", ["snap", "--detail", "minimal"]),
+            ("grep Show HN", ["grep", "points", "--max-matches", "5"]),
+        ])
+
+        # Workflow C: Reuse already-opened tab via `go` + lossless delta
+        workflows["reuse_opened_tab"] = _run_wf([
+            ("tabs", ["tabs"]),
+            ("go wikipedia --snap", ["go", "wikipedia", "--snap", "--limit", "15"]),
+            ("snap --diff", ["snap", "--limit", "15", "--diff"]),
+        ])
+    finally:
+        _run_cli(["--port", dport, "stop"])
+
+    return workflows
+
+
+def bench_action_cache_replay() -> dict[str, Any]:
+    """Live Playwright benchmark: cold snap+click vs 0-token warm replay vs self-healed replay."""
+    html_v1 = b"""<!doctype html><html><head><title>Checkout v1</title></head><body><main>
+      <input id="q1" name="query" placeholder="Search items">
+      <button id="buy-v1" data-testid="buy-v1" type="button" onclick="document.getElementById('out').textContent='BOUGHT:'+document.getElementById('q1').value">Buy Now</button>
+      <div id="out">IDLE</div></main></body></html>"""
+    html_v2 = b"""<!doctype html><html><head><title>Checkout v2</title></head><body><main>
+      <input id="q2" name="query" placeholder="Search items">
+      <button id="buy-v2" data-testid="buy-v2" type="button" onclick="document.getElementById('out').textContent='HEALED:'+document.getElementById('q2').value">Buy Now</button>
+      <div id="out">IDLE</div></main></body></html>"""
+    ver = {"v": 1}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            b = html_v1 if ver["v"] == 1 else html_v2
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), H)
+    hport = srv.server_address[1]
+    dport = str(_free_port())
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    intent = f"bench-buy-{hport}"
+    try:
+        _run_cli(["--port", dport, "open", f"http://127.0.0.1:{hport}/item/1"])
+        # Cold path: snap + click --cache-as
+        _, snap_ms, snap_out, _ = _run_cli(["--port", dport, "snap"])
+        _, cold_ms, cold_out, _ = _run_cli(["--port", dport, "click", "2", "--cache-as", intent])
+        cold_toks = _est_tokens(snap_out) + _est_tokens(cold_out)
+
+        # Warm path (no snap needed!): replay on /item/2
+        _run_cli(["--port", dport, "open", f"http://127.0.0.1:{hport}/item/2"])
+        rc_w, warm_ms, warm_out, _ = _run_cli(["--port", dport, "replay", intent])
+        warm_toks = _est_tokens(warm_out)
+
+        # Self-heal path after DOM redesign (v2)
+        ver["v"] = 2
+        _run_cli(["--port", dport, "open", f"http://127.0.0.1:{hport}/item/3"])
+        from snaptab import action_cache
+        store = action_cache._load_store()
+        for k, v in store.items():
+            if v.get("intent") == intent:
+                v["selectors"] = ["#buy-v1", '[data-testid="buy-v1"]']
+        action_cache._save_store(store)
+        rc_h, heal_ms, heal_out, _ = _run_cli(["--port", dport, "replay", intent])
+        heal_toks = _est_tokens(heal_out)
+
+        return {
+            "cold_snap_plus_click_ms": round(snap_ms + cold_ms, 1),
+            "cold_est_tokens": cold_toks,
+            "warm_replay_rc": rc_w,
+            "warm_replay_ms": round(warm_ms, 1),
+            "warm_est_tokens": warm_toks,
+            "warm_token_savings_pct": round((1 - warm_toks / cold_toks) * 100, 2) if cold_toks else 0.0,
+            "self_heal_rc": rc_h,
+            "self_heal_ms": round(heal_ms, 1),
+            "self_heal_est_tokens": heal_toks,
+        }
+    finally:
+        _run_cli(["cache", "clear", "--intent", intent])
+        _run_cli(["--port", dport, "stop"])
+        srv.shutdown()
 
 
 def main() -> None:
@@ -240,7 +385,9 @@ def main() -> None:
         "live_sites": bench_live_sites(),
         "toon_25_cards": bench_toon_25_cards(),
         "tier0_and_304": bench_tier0_and_304(),
-        "desktop_uia": bench_desktop_uia(),
+        "action_cache_replay": bench_action_cache_replay(),
+        "browser_workflows": bench_browser_search_newtab_and_reuse(),
+        "desktop_traverse_and_open": bench_desktop_traverse_and_open(),
     }
     print(json.dumps(report, indent=2, ensure_ascii=False))
 
