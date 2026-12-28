@@ -244,7 +244,11 @@ SNAP_JS = r"""
       const cm = cardMetaFor(el);
       if (cm) {
         item.card_group = cm.group;
-        if (cm.meta && cm.meta !== label) item.card_meta = cm.meta;
+        let extraMeta = cm.meta || '';
+        if (label && extraMeta.toLowerCase().startsWith(label.toLowerCase())) {
+          extraMeta = extraMeta.slice(label.length).trim();
+        }
+        if (extraMeta) item.card_meta = clean(extraMeta, 45);
       }
     }
     items.push(item);
@@ -688,14 +692,20 @@ def fold_repeating_cards_toon(
         name = re.sub(r"[^a-zA-Z0-9_]", "_", key.split("|", 1)[0]).strip("_") or "cards"
         lines = [f"{name}[{len(rows)}]{{{','.join(cols)}}}:"]
         for r in rows:
-            folded_refs.add(int(r["ref"]))
             vals = [str(r["ref"]), _toon_escape(r.get("label", ""))]
             if has_meta:
                 vals.append(_toon_escape(r.get("card_meta", "")))
             if has_href:
                 vals.append(_toon_escape(r.get("href", "")))
             lines.append(",".join(vals))
-        toon_blocks.append("\n".join(lines))
+        block = "\n".join(lines)
+        # Only fold if TOON is genuinely compact (never inflate token count)
+        raw_est = sum(len(f'[{r["ref"]}] {r.get("tag","")} "{r.get("label","")}"') + 1 for r in rows)
+        if not has_meta and len(block) > raw_est:
+            continue
+        for r in rows:
+            folded_refs.add(int(r["ref"]))
+        toon_blocks.append(block)
 
     remaining = [
         {k: v for k, v in it.items() if k not in ("card_group", "card_meta")}

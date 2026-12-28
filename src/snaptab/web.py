@@ -24,7 +24,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "snaptab/0.5 (+https://github.com/LinMhlaDoRh/snaptab)"
+USER_AGENT = "snaptab/0.6 (+https://github.com/LinMhlaDoRh/snaptab)"
 
 NATIVE_CHANNELS = {
     "web",

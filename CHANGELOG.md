@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 — 2026-12-28
+
+- **Security & QA Hardening**:
+  - **Localhost CSRF & CSWSH protection**: All local HTTP daemons (`19223`, `19225`, `19227`) now require a per-user `X-SnapTab-Token` (`~/.snaptab/auth.token`) and `Content-Type: application/json`, and reject cross-origin (`Origin`) HTTP and web-origin WebSocket (`19226`) requests.
+  - **Strict anti-bot & fail-loud guarantees**: Browser-rendered `read` fallbacks run `is_antibot_text` and halt with `EXIT=1` on Cloudflare/CAPTCHA gates; YouTube `--subtitles` fails loudly when `yt-dlp` or subtitle tracks are unavailable; Exa rate-limit errors and DuckDuckGo bot walls fail loudly instead of returning fake `EXIT=0` results.
+  - **IDPI sanitization**: Strips zero-width Unicode spoofing characters and redacts prompt-injection directives (`[REDACTED_PROMPT_INJECTION]`) on extracted web/page text (plus optional `SNAPTAB_UNTRUSTED_FENCE=1`).
+- **Next-Gen Token & Compatibility Upgrades**:
+  - **Tier-0 SSR hydration & JSON-LD + `ETag`/`304 Not Modified` caching**: Automatically extracts `__NEXT_DATA__`, `__NUXT__`, `__APOLLO_STATE__`, `__INITIAL_STATE__`, and `application/ld+json` and caches HTTP validators for zero-body `304` revalidation.
+  - **3-level progressive disclosure (`snap --detail minimal|summary|full`)**, viewport overflow counter (`+N more controls below; scroll to reveal`), and semantic `data-testid`/`id`/class fallback labels for unlabeled enterprise controls.
+  - **Quake-III 32-slot ring-buffer deltas (`snap --since <seq>`) & 64-bit SimHash loop breaker** (`[LOOP WARNING]` when consecutive actions leave page state unchanged).
+  - **RoadRunner / DEPTA repeating-card TOON folding**: Folds ≥3 isomorphic sibling cards into compact read-only TOON tables while preserving per-card metadata.
+  - **Universal DOM piercing & autonomy**: Open Shadow DOM + same-origin iframe piercing, MV3 `chrome.storage.session` tab persistence, zero-vision Flutter Web `Enable accessibility` auto-clicker, opportunistic W3C WebMCP (`navigator.modelContext`) probe, and deterministic `snaptab assert` (`--url-contains`, `--text-contains`, `--exists`).
+  - **Windows UIA parity**: Persisted `app snap --diff` baselines in direct mode, accurate `total_found` counts, repeated-item collapsing, and `--all` flag.
+- **Verified Benchmarks & Real Integration Suite**:
+  - Added reproducible live benchmark suite (`benchmarks/run_benchmarks.py`) showing **95.9%–99.99% token reduction** on live Hacker News, Wikipedia, and GitHub pages.
+  - Added real integration tests (`tests/test_integration.py`, 30/30 passing) and `node --check` JS validation in CI.
+
 ## 0.5.0 — 2026-12-21
 
 - **Zero-indirect-token-burn hardening & bug fixes**:

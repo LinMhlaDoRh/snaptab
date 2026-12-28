@@ -34,7 +34,7 @@ Most browser MCP servers and computer-use vision agents burn through your contex
 | Vision / Computer-Use Screenshot Loops | ~18,000–32,000 tokens | Rarely | Yes (fragile pixels) | Automation bar |
 | Raw HTML / MCP Server (35+ Tool Schemas) | ~5,000–12,000 tokens | Rarely | Separate MCP server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab v0.5** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
+| **SnapTab v0.6** | **~120–450 tokens** *(~5–10 via `macro`)* | **Yes (Chrome, Edge, Brave)** | **Yes (Windows UIA tree)** | **None (MV3 extension bridge)** |
 
 ### See the Difference (~35 tokens instead of a 2,000-token screenshot)
 
@@ -52,6 +52,21 @@ DIFF +2 (unchanged=4) | LinMhlaDoRh/snaptab | github.com/LinMhlaDoRh/snaptab
 [5] in val="https://github.com/LinMhlaDoRh/snaptab.git"
 [6] btn "Copy url to clipboard"
 ```
+
+### Live Verified Benchmarks (`v0.6.0`)
+
+Measured live on real sites and real CLI/daemon runs via [`benchmarks/run_benchmarks.py`](benchmarks/run_benchmarks.py) (reproduce anytime with `uv run python benchmarks/run_benchmarks.py`; token estimates use `~chars/4`):
+
+| Live Target | Raw HTML | `snap --detail minimal` | `snap --viewport-only` | `snap --since <seq>` (Delta) |
+|---|---|---|---|---|
+| **Hacker News** (`news.ycombinator.com`) | 32,703 chars (~8,176 tok) | **60 chars (~15 tok, -99.82%)** | **1,347 chars (~337 tok, -95.88%)** | **115 chars (~29 tok, -99.65%)** |
+| **Wikipedia** (`Python`) | 1,293,674 chars (~323,419 tok) | **1,153 chars (~289 tok, -99.91%)** | **1,792 chars (~448 tok, -99.86%)** | **178 chars (~45 tok, -99.99%)** |
+| **GitHub** (`LinMhlaDoRh/snaptab`) | 335,221 chars (~83,806 tok) | **623 chars (~156 tok, -99.81%)** | **1,541 chars (~386 tok, -99.54%)** | **166 chars (~42 tok, -99.95%)** |
+
+- **Tier-0 Zero-Browser Caching**: Live `snaptab read https://arxiv.org/abs/2303.08774` dropped from **1,812.6 ms / ~277 tok** to **455.4 ms / ~48 tok** (`UNCHANGED #...` TTL hit, **4.0× faster, -82.7% tokens**). Local SSR `__NEXT_DATA__` extraction completed in **67.7 ms** (0 browser RAM) and revalidated via `ETag` `304 Not Modified` in **55.9 ms** (0 body bytes).
+- **RoadRunner TOON Card Folding (25-product grid)**: Compressed `3,430` raw HTML chars (~858 tok) to `1,837` chars (~460 tok, **-46.4% vs raw HTML**) while retaining full per-card price/rating/stock metadata.
+
+---
 
 ### 4-Tier Near-Zero-Token Architecture
 

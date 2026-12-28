@@ -57,7 +57,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.5.0" }));
+    ws.send(JSON.stringify({ type: "hello", browser: detectBrowserName(), version: "0.6.0" }));
   };
 
   ws.onmessage = async (event) => {
@@ -420,7 +420,11 @@ function pageSnap(opts) {
       const cm = cardMetaFor(el);
       if (cm) {
         item.card_group = cm.group;
-        if (cm.meta && cm.meta !== label) item.card_meta = cm.meta;
+        let extraMeta = cm.meta || "";
+        if (label && extraMeta.toLowerCase().startsWith(label.toLowerCase())) {
+          extraMeta = extraMeta.slice(label.length).trim();
+        }
+        if (extraMeta) item.card_meta = clean(extraMeta, 45);
       }
     }
     items.push(item);
