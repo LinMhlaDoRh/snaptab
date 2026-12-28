@@ -23,8 +23,9 @@ from snaptab.dom import (
     SNAP_JS,
     TABLES_JS,
     TEXT_JS,
+    SnapRingBuffer,
     collapse_repeated_items,
-    compute_snap_diff,
+    fold_repeating_cards_toon,
 )
 
 
@@ -50,7 +51,7 @@ class BrowserController:
         self._browser: Browser | None = None
         self._ctx: BrowserContext | None = None
         self._active_index: int = 0
-        self._last_snaps: dict[int, dict[str, Any]] = {}
+        self._ring = SnapRingBuffer(maxlen=32)
         self._start_browser()
 
     def _start_browser(self) -> None:
@@ -179,6 +180,7 @@ class BrowserController:
                     "all": bool(params.get("all", False)),
                     "match": params.get("match"),
                     "only": params.get("only"),
+                    "_from_action": True,
                 },
             )
             if snap_res.get("ok"):
@@ -231,6 +233,7 @@ class BrowserController:
             data = self.page.evaluate(
                 SNAP_JS,
                 {
+                    "detail": params.get("detail", "summary"),
                     "limit": int(params.get("limit", 50)),
                     "selector": params.get("selector"),
                     "viewportOnly": bool(params.get("viewport_only", False)),
@@ -241,14 +244,22 @@ class BrowserController:
                 },
             )
             res = {"ok": "error" not in data, **data}
-            prev = self._last_snaps.get(self._active_index)
+            tab_key = f"tab:{self._active_index}"
             if res.get("ok"):
                 if not params.get("all") and isinstance(res.get("items"), list):
-                    res["items"] = collapse_repeated_items(res["items"])
+                    rem, toon_blocks = fold_repeating_cards_toon(res["items"])
+                    if toon_blocks:
+                        res["toon_blocks"] = toon_blocks
+                    res["items"] = collapse_repeated_items(rem)
                     res["shown"] = len(res["items"])
-                self._last_snaps[self._active_index] = res
-            if params.get("diff") and res.get("ok"):
-                return compute_snap_diff(prev, res)
+                self._ring.record(tab_key, res, is_action=bool(params.get("_from_action")))
+            since_seq = params.get("since")
+            if (params.get("diff") or since_seq is not None) and res.get("ok"):
+                return self._ring.diff_from(
+                    tab_key,
+                    res,
+                    since_seq=int(since_seq) if since_seq is not None else None,
+                )
             return res
 
         if op == "text":
@@ -390,6 +401,44 @@ class BrowserController:
             else:
                 self.page.wait_for_timeout(int(params.get("ms", 1000)))
             return {"ok": True, "url": self.page.url}
+
+        if op == "assert":
+            url_contains = params.get("url_contains")
+            text_contains = params.get("text_contains")
+            exists = params.get("exists")
+            timeout_ms = max(100, int(params.get("timeout_ms", 5000)))
+            poll_ms = max(50, int(params.get("poll_ms", 200)))
+            if not any([url_contains, text_contains, exists]):
+                return {"ok": False, "error": "assert requires at least one of url_contains, text_contains, or exists"}
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            last_reason = "assertion failed"
+            while True:
+                ok_all = True
+                if url_contains and str(url_contains).lower() not in (self.page.url or "").lower():
+                    ok_all = False
+                    last_reason = f"URL '{self.page.url}' does not contain '{url_contains}'"
+                if ok_all and exists:
+                    try:
+                        if self._resolve_locator(exists).count() < 1:
+                            ok_all = False
+                            last_reason = f"Target does not exist: {exists}"
+                    except Exception as exc:
+                        ok_all = False
+                        last_reason = f"Target check failed ({exists}): {exc}"
+                if ok_all and text_contains:
+                    try:
+                        body_txt = self.page.evaluate("() => (document.body && (document.body.innerText || document.body.textContent)) || ''")
+                        if str(text_contains).lower() not in str(body_txt).lower():
+                            ok_all = False
+                            last_reason = f"Page text does not contain '{text_contains}'"
+                    except Exception as exc:
+                        ok_all = False
+                        last_reason = f"Text check failed: {exc}"
+                if ok_all:
+                    return {"ok": True, "asserted": True, "url": self.page.url}
+                if time.monotonic() >= deadline:
+                    return {"ok": False, "error": f"Assertion failed after {timeout_ms}ms: {last_reason}", "url": self.page.url}
+                self.page.wait_for_timeout(poll_ms)
 
         if op == "eval":
             expr = params["js"]

@@ -7,6 +7,29 @@ let ws = null;
 let connecting = false;
 let activeTabId = null;
 
+function setActiveTabId(tabId) {
+  activeTabId = tabId;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      if (tabId == null) chrome.storage.session.remove("stActiveTabId");
+      else chrome.storage.session.set({ stActiveTabId: tabId });
+    }
+  } catch (_) {}
+}
+
+async function hydrateActiveTabId() {
+  if (activeTabId != null) return activeTabId;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get("stActiveTabId");
+      if (data && data.stActiveTabId != null) {
+        activeTabId = data.stActiveTabId;
+      }
+    }
+  } catch (_) {}
+  return activeTabId;
+}
+
 function detectBrowserName() {
   const ua = (navigator.userAgent || "").toLowerCase();
   if (ua.includes("edg/")) return "edge";
@@ -69,9 +92,9 @@ function connect() {
   };
 }
 
-// Track manual tab switches by the user so activeTabId stays fresh
+// Track manual tab switches by the user so activeTabId stays fresh across MV3 sleeps
 chrome.tabs.onActivated.addListener(({ tabId }) => {
-  activeTabId = tabId;
+  setActiveTabId(tabId);
 });
 
 // Keep service worker awake and auto-reconnect every 15s
@@ -103,6 +126,7 @@ async function getTabs() {
 }
 
 async function resolveTab(explicitTabId, requireWeb = false) {
+  await hydrateActiveTabId();
   const tabs = await getTabs();
   if (explicitTabId != null) {
     const found = tabs.find((t) => t.id === explicitTabId);
@@ -114,20 +138,20 @@ async function resolveTab(explicitTabId, requireWeb = false) {
   }
   const activeWeb = tabs.find((t) => t.active && !isInternalUrl(t.url));
   if (activeWeb) {
-    activeTabId = activeWeb.id;
+    setActiveTabId(activeWeb.id);
     return activeWeb;
   }
   if (requireWeb) {
     const anyWeb = [...tabs].reverse().find((t) => !isInternalUrl(t.url));
     if (anyWeb) {
-      activeTabId = anyWeb.id;
+      setActiveTabId(anyWeb.id);
       return anyWeb;
     }
     throw new Error("Active tab is an internal browser page. Open or switch to a web tab first.");
   }
   const fallback = tabs.find((t) => t.active) || tabs[0];
   if (!fallback) throw new Error("No open tabs found");
-  activeTabId = fallback.id;
+  setActiveTabId(fallback.id);
   return fallback;
 }
 
@@ -170,10 +194,12 @@ function waitForTabLoad(tabId, timeoutMs = 20000) {
 // --- Injected page helpers ---
 
 function pageSnap(opts) {
-  const limit = (opts && opts.limit) || 50;
+  const detail = String((opts && opts.detail) || "summary").toLowerCase();
+  const limit = Number((opts && opts.limit) || (detail === "full" ? 120 : 50));
   const selector = (opts && opts.selector) || null;
   const includeAll = !!(opts && opts.all);
-  const includeHrefs = !!(opts && opts.hrefs);
+  const includeHrefs = !!(opts && opts.hrefs) || detail === "full";
+  const viewportOnly = detail === "full" ? false : !!(opts && opts.viewportOnly);
   const only = (opts && opts.only) ? String(opts.only).toLowerCase() : null;
   const matchRaw = (opts && opts.match) ? String(opts.match) : null;
   let matchRe = null;
@@ -198,6 +224,81 @@ function pageSnap(opts) {
     '[contenteditable="true"]',
   ].join(",");
 
+  let flutterA11yEnabled = false;
+  const flutterPlaceholder = document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"], [aria-label="Enable accessibility"]');
+  if (flutterPlaceholder && !document.querySelector("flt-semantics")) {
+    try { flutterPlaceholder.click(); flutterA11yEnabled = true; } catch (_) {}
+  }
+
+  let webmcp = false;
+  let webmcpTools = [];
+  try {
+    if (typeof navigator !== "undefined" && navigator.modelContext) {
+      webmcp = true;
+      if (typeof navigator.modelContext.getTools === "function") {
+        const t = navigator.modelContext.getTools();
+        if (Array.isArray(t)) webmcpTools = t.slice(0, 10).map((x) => String((x && x.name) || x));
+      }
+    }
+  } catch (_) {}
+
+  function queryAllDeep(rootNode, sel) {
+    const out = [];
+    const seenNodes = new Set();
+    function walk(node) {
+      if (!node || !node.querySelectorAll) return;
+      for (const el of node.querySelectorAll(sel)) {
+        if (!seenNodes.has(el)) { seenNodes.add(el); out.push(el); }
+      }
+      for (const host of node.querySelectorAll("*")) {
+        if (host.shadowRoot) walk(host.shadowRoot);
+        if (host.tagName === "IFRAME") {
+          try { if (host.contentDocument) walk(host.contentDocument); } catch (_) {}
+        }
+      }
+    }
+    walk(rootNode);
+    return out;
+  }
+
+  const clean = (s, maxLen = 60) => {
+    if (!s) return "";
+    const t = String(s).replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "").replace(/\s+/g, " ").trim();
+    return t.length > maxLen ? t.slice(0, maxLen - 1) + "…" : t;
+  };
+
+  if (detail === "minimal") {
+    const lmSel = 'header, nav, main, article, aside, footer, dialog[open], [role="main"], [role="navigation"], [role="dialog"], [role="banner"], [role="contentinfo"]';
+    const lmNodes = Array.from(document.querySelectorAll(lmSel));
+    const landmarks = [];
+    const seenLm = new Set();
+    for (const lm of lmNodes) {
+      const st = window.getComputedStyle(lm);
+      const r = lm.getBoundingClientRect();
+      if (st.display === "none" || st.visibility === "hidden" || r.width < 10 || r.height < 10) continue;
+      const name = (lm.getAttribute("role") || lm.tagName.toLowerCase()) + (lm.getAttribute("aria-label") ? `(${clean(lm.getAttribute("aria-label"), 24)})` : "");
+      const key = `${name}:${Math.round(r.top)}`;
+      if (seenLm.has(key)) continue;
+      seenLm.add(key);
+      const links = lm.querySelectorAll('a[href], [role="link"]').length;
+      const buttons = lm.querySelectorAll('button, [role="button"], [role="tab"]').length;
+      const inputs = lm.querySelectorAll('input:not([type="hidden"]), textarea, select, [role="textbox"]').length;
+      if (links || buttons || inputs) landmarks.push({ landmark: name, links, buttons, inputs });
+    }
+    return {
+      ok: true,
+      url: location.href,
+      title: clean(document.title, 80),
+      detail: "minimal",
+      landmarks,
+      total_found: queryAllDeep(document, query).length,
+      shown: landmarks.length,
+      items: [],
+      ...(flutterA11yEnabled ? { flutter_a11y_enabled: true } : {}),
+      ...(webmcp ? { webmcp: true, webmcp_tools: webmcpTools } : {}),
+    };
+  }
+
   let root = selector ? document.querySelector(selector) : null;
   let scopedModal = false;
   if (!root && !selector && !includeAll) {
@@ -216,23 +317,36 @@ function pageSnap(opts) {
   if (!root) root = selector ? null : document;
   if (!root) return { ok: false, error: `Selector not found: ${selector}`, items: [] };
 
-  document.querySelectorAll("[data-st-ref]").forEach((el) => el.removeAttribute("data-st-ref"));
+  queryAllDeep(document, "[data-st-ref]").forEach((el) => el.removeAttribute("data-st-ref"));
   window.__stRefMeta = {};
 
-  const nodes = Array.from(root.querySelectorAll(query));
+  const nodes = queryAllDeep(root, query);
   const items = [];
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
 
-  const clean = (s, maxLen = 60) => {
-    if (!s) return "";
-    const t = String(s).replace(/\s+/g, " ").trim();
-    return t.length > maxLen ? t.slice(0, maxLen - 1) + "…" : t;
-  };
+  function semanticHint(el) {
+    const tid = el.getAttribute("data-testid") || el.getAttribute("data-test") || el.id || "";
+    if (tid && !/^\d+$/.test(tid)) return clean(tid, 32);
+    const cls = typeof el.className === "string" ? el.className : "";
+    const tokens = cls.split(/\s+/).filter((c) => c.length >= 4 && !/^(flex|grid|block|inline|hidden|relative|absolute|fixed|w-|h-|p-|px-|py-|m-|mx-|my-|mt-|mb-|ml-|mr-|text-|bg-|border|rounded|shadow|gap-|items-|justify-|col-|row-)/.test(c));
+    return tokens.length ? clean(tokens[0], 32) : "";
+  }
+
+  function cardMetaFor(el) {
+    const card = el.closest('li, article, [role="listitem"], [data-card], .card');
+    if (!card || !card.parentElement) return null;
+    const sibs = Array.from(card.parentElement.children).filter((c) => c.tagName === card.tagName);
+    if (sibs.length < 3) return null;
+    const p = card.parentElement;
+    const pid = p.id || p.getAttribute("role") || p.tagName.toLowerCase();
+    const cardText = clean(card.innerText || card.textContent || "", 90);
+    return { group: `${pid}:${card.tagName.toLowerCase()}`, meta: cardText };
+  }
 
   let ref = 0;
+  let belowViewport = 0;
   for (const el of nodes) {
-    if (items.length >= limit) break;
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) continue;
     const rect = el.getBoundingClientRect();
@@ -240,8 +354,10 @@ function pageSnap(opts) {
     if (rect.bottom <= 0 || rect.right <= 0) continue;
     if (style.clip === "rect(0px, 0px, 0px, 0px)" || style.clipPath === "inset(50%)") continue;
 
-    const inView = rect.bottom >= 0 && rect.top <= vh * 2 && rect.right >= 0 && rect.left <= vw;
-    if (opts && opts.viewportOnly && !inView) continue;
+    const inView = rect.bottom >= 0 && rect.top <= vh && rect.right >= 0 && rect.left <= vw;
+    if (rect.top > vh) belowViewport += 1;
+    if (viewportOnly && !inView) continue;
+    if (items.length >= limit) continue;
 
     let tag = el.tagName.toLowerCase();
     const type = el.getAttribute("type") || "";
@@ -249,7 +365,8 @@ function pageSnap(opts) {
     const aria = el.getAttribute("aria-label") || el.getAttribute("title") || "";
     const placeholder = el.getAttribute("placeholder") || "";
     const text = clean(el.innerText || el.textContent || aria || el.getAttribute("alt") || "");
-    const label = text || clean(aria) || clean(placeholder);
+    const hint = !text && !aria && !placeholder ? semanticHint(el) : "";
+    const label = text || clean(aria) || clean(placeholder) || hint;
 
     if (!includeAll && tag === "a" && /^(skip to |jump to |accessibility help)/i.test(label)) continue;
 
@@ -299,6 +416,13 @@ function pageSnap(opts) {
       else if (type !== "password" && el.value) item.value = clean(el.value, 40);
     }
     if (el.disabled) item.disabled = true;
+    if (!includeAll) {
+      const cm = cardMetaFor(el);
+      if (cm) {
+        item.card_group = cm.group;
+        if (cm.meta && cm.meta !== label) item.card_meta = cm.meta;
+      }
+    }
     items.push(item);
   }
 
@@ -306,10 +430,14 @@ function pageSnap(opts) {
     ok: true,
     url: location.href,
     title: clean(document.title, 80),
+    detail,
     modal: scopedModal,
+    below_viewport: belowViewport,
     total_found: nodes.length,
     shown: items.length,
     items,
+    ...(flutterA11yEnabled ? { flutter_a11y_enabled: true } : {}),
+    ...(webmcp ? { webmcp: true, webmcp_tools: webmcpTools } : {}),
   };
 }
 
@@ -917,7 +1045,7 @@ async function handleCommand(op, params) {
       if (idx < 0) return { ok: false, error: `No open tab matching '${target}'` };
     }
     const tab = tabs[idx];
-    activeTabId = tab.id;
+    setActiveTabId(tab.id);
     await chrome.tabs.update(tab.id, { active: true });
     if (tab.windowId != null) {
       try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (_) {}
@@ -929,7 +1057,7 @@ async function handleCommand(op, params) {
     let url = params.url || undefined;
     if (url && !/^(https?:|file:|about:|chrome:)/i.test(url)) url = "https://" + url;
     const tab = await chrome.tabs.create({ url, active: true });
-    activeTabId = tab.id;
+    setActiveTabId(tab.id);
     if (url) await waitForTabLoad(tab.id, 15000);
     const updated = await chrome.tabs.get(tab.id);
     const tabs = await getTabs();
@@ -948,7 +1076,7 @@ async function handleCommand(op, params) {
     }
     if (tab) {
       await chrome.tabs.remove(tab.id);
-      if (activeTabId === tab.id) activeTabId = null;
+      if (activeTabId === tab.id) setActiveTabId(null);
     }
     return { ok: true, remaining: (await getTabs()).length };
   }
@@ -1005,6 +1133,7 @@ async function handleCommand(op, params) {
     const tab = await resolveTab(null, true);
     const res = await execInTab(tab.id, pageSnap, [
       {
+        detail: params.detail || "summary",
         limit: params.limit || 50,
         selector: params.selector || null,
         viewportOnly: !!params.viewport_only,
@@ -1095,6 +1224,58 @@ async function handleCommand(op, params) {
     return { ok: true, url: tab.url || "" };
   }
 
+  if (op === "assert") {
+    const tab = await resolveTab(null, true);
+    const urlContains = params.url_contains || null;
+    const textContains = params.text_contains || null;
+    const exists = params.exists || null;
+    if (!urlContains && !textContains && !exists) {
+      return { ok: false, error: "assert requires at least one of url_contains, text_contains, or exists" };
+    }
+    const timeoutMs = Math.max(100, Number(params.timeout_ms || 5000));
+    const pollMs = Math.max(50, Number(params.poll_ms || 200));
+    const deadline = Date.now() + timeoutMs;
+    let lastReason = "assertion failed";
+    while (true) {
+      const updated = await chrome.tabs.get(tab.id);
+      const curUrl = updated.url || "";
+      let okAll = true;
+      if (urlContains && !curUrl.toLowerCase().includes(String(urlContains).toLowerCase())) {
+        okAll = false;
+        lastReason = `URL '${curUrl}' does not contain '${urlContains}'`;
+      }
+      if (okAll && (exists || textContains)) {
+        const check = await execInTab(
+          tab.id,
+          (ex, tc) => {
+            if (ex) {
+              const s = String(ex).trim().replace(/^@/, "");
+              const el = /^\d+$/.test(s) ? document.querySelector(`[data-st-ref="${s}"]`) : document.querySelector(s);
+              if (!el) return { ok: false, reason: `Target does not exist: ${ex}` };
+            }
+            if (tc) {
+              const txt = (document.body && (document.body.innerText || document.body.textContent)) || "";
+              if (!txt.toLowerCase().includes(String(tc).toLowerCase())) {
+                return { ok: false, reason: `Page text does not contain '${tc}'` };
+              }
+            }
+            return { ok: true };
+          },
+          [exists, textContains]
+        );
+        if (!check || !check.ok) {
+          okAll = false;
+          lastReason = (check && check.reason) || "assertion failed";
+        }
+      }
+      if (okAll) return { ok: true, asserted: true, url: curUrl };
+      if (Date.now() >= deadline) {
+        return { ok: false, error: `Assertion failed after ${timeoutMs}ms: ${lastReason}`, url: curUrl };
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+
   if (op === "screenshot") {
     const tab = await resolveTab(null, true);
     await chrome.tabs.update(tab.id, { active: true });
@@ -1173,7 +1354,7 @@ async function handleCommand(op, params) {
     let tab = matchTab;
     let reused = true;
     if (tab) {
-      activeTabId = tab.id;
+      setActiveTabId(tab.id);
       await chrome.tabs.update(tab.id, { active: true });
       if (tab.windowId != null) {
         try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (_) {}
@@ -1181,7 +1362,7 @@ async function handleCommand(op, params) {
     } else if (fullUrl) {
       reused = false;
       tab = await chrome.tabs.create({ url: fullUrl, active: true });
-      activeTabId = tab.id;
+      setActiveTabId(tab.id);
       await waitForTabLoad(tab.id, 20000);
       tab = await chrome.tabs.get(tab.id);
     } else {

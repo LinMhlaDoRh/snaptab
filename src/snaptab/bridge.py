@@ -17,14 +17,14 @@ from typing import Any
 from websockets.asyncio.server import ServerConnection, serve
 
 from snaptab.config import DEFAULT_BRIDGE_HTTP_PORT, DEFAULT_BRIDGE_WS_PORT, validate_local_request
-from snaptab.dom import collapse_repeated_items, compute_snap_diff
+from snaptab.dom import SnapRingBuffer, collapse_repeated_items, fold_repeating_cards_toon
 
 
 class ExtensionBridge:
     def __init__(self) -> None:
         self.clients: dict[str, ServerConnection] = {}  # browser_name -> ws
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self.last_snaps: dict[str, dict[str, Any]] = {}  # f"{browser_name}:{tab_id}" -> last snap
+        self.ring = SnapRingBuffer(maxlen=32)
         self.stop_event = asyncio.Event()
 
     async def ws_handler(self, ws: ServerConnection) -> None:
@@ -135,19 +135,29 @@ class ExtensionBridge:
                 res["path"] = str(out_path)
             elif op == "snap" and res.get("ok"):
                 if not params.get("all") and isinstance(res.get("items"), list):
-                    res["items"] = collapse_repeated_items(res["items"])
+                    rem, toon_blocks = fold_repeating_cards_toon(res["items"])
+                    if toon_blocks:
+                        res["toon_blocks"] = toon_blocks
+                    res["items"] = collapse_repeated_items(rem)
                     res["shown"] = len(res["items"])
                 tab_key = f"{name}:{res.get('tab_id', 'default')}"
-                prev = self.last_snaps.get(tab_key)
-                self.last_snaps[tab_key] = res
-                if want_diff:
-                    res = compute_snap_diff(prev, res)
+                self.ring.record(tab_key, res, is_action=bool(params.get("_from_action")))
+                since_seq = params.get("since")
+                if want_diff or since_seq is not None:
+                    res = self.ring.diff_from(
+                        tab_key,
+                        res,
+                        since_seq=int(since_seq) if since_seq is not None else None,
+                    )
             elif op in ("open", "go") and params.get("snap") and isinstance(res.get("snap"), dict) and res["snap"].get("ok"):
                 if not params.get("all") and isinstance(res["snap"].get("items"), list):
-                    res["snap"]["items"] = collapse_repeated_items(res["snap"]["items"])
+                    rem, toon_blocks = fold_repeating_cards_toon(res["snap"]["items"])
+                    if toon_blocks:
+                        res["snap"]["toon_blocks"] = toon_blocks
+                    res["snap"]["items"] = collapse_repeated_items(rem)
                     res["snap"]["shown"] = len(res["snap"]["items"])
                 tab_key = f"{name}:{res['snap'].get('tab_id', 'default')}"
-                self.last_snaps[tab_key] = res["snap"]
+                self.ring.record(tab_key, res["snap"])
             elif (want_diff or want_snap) and res.get("ok"):
                 snap_res = await self.dispatch(
                     "snap",
@@ -158,6 +168,7 @@ class ExtensionBridge:
                         "all": bool(params.get("all", False)),
                         "match": params.get("match"),
                         "only": params.get("only"),
+                        "_from_action": op not in ("scroll", "tab"),
                     },
                     browser=name,
                 )

@@ -62,10 +62,60 @@ _VTT_TIME_RE = re.compile(
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_IDPI_PATTERNS = (
+    re.compile(r"(?i)\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b"),
+    re.compile(r"(?i)\bdisregard\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions?|rules?)\b"),
+    re.compile(r"(?i)<\|\s*(?:im_start|system|endoftext)\s*\|>"),
+    re.compile(r"(?i)\byou\s+are\s+now\s+(?:in\s+)?developer\s+mode\b"),
+)
+
+
+def sanitize_untrusted_text(text: str) -> tuple[str, bool]:
+    """Strip invisible Unicode spoofing chars and neutralize obvious prompt-injection directives."""
+    if not text:
+        return "", False
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    flagged = False
+    for pat in _IDPI_PATTERNS:
+        if pat.search(cleaned):
+            flagged = True
+            cleaned = pat.sub("[REDACTED_PROMPT_INJECTION]", cleaned)
+    return cleaned, flagged
+
+
 def is_antibot_text(text: str) -> bool:
     """Detect anti-bot / human-verification gates so snaptab stops cleanly."""
     low = (text or "")[:4000].lower()
     return any(p in low for p in _ANTIBOT_PATTERNS)
+
+
+def _http_get_with_headers(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+    data: bytes | None = None,
+    method: str | None = None,
+) -> tuple[int, str, str, dict[str, str]]:
+    hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method or ("POST" if data is not None else "GET"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                try:
+                    raw = gzip.decompress(raw)
+                except Exception:
+                    pass
+            ct = resp.headers.get("Content-Type") or ""
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, ct, raw.decode("utf-8", errors="replace"), resp_hdrs
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return 304, "", "", {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        raise
 
 
 def _http_get(
@@ -75,19 +125,8 @@ def _http_get(
     data: bytes | None = None,
     method: str | None = None,
 ) -> tuple[int, str, str]:
-    hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
-    if headers:
-        hdrs.update(headers)
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method or ("POST" if data is not None else "GET"))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-            try:
-                raw = gzip.decompress(raw)
-            except Exception:
-                pass
-        ct = resp.headers.get("Content-Type") or ""
-        return resp.status, ct, raw.decode("utf-8", errors="replace")
+    status, ct, body, _ = _http_get_with_headers(url, headers=headers, timeout=timeout, data=data, method=method)
+    return status, ct, body
 
 
 class _CleanTextExtractor(HTMLParser):
@@ -557,14 +596,105 @@ def _read_via_jina(url: str, timeout: float = 12.0) -> dict[str, Any] | None:
         return None
 
 
+_JSONLD_RE = re.compile(
+    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+    re.I | re.S,
+)
+_NEXT_DATA_RE = re.compile(
+    r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+    re.I | re.S,
+)
+_STATE_BLOB_RE = re.compile(
+    r'window\.(__NUXT__|__APOLLO_STATE__|__INITIAL_STATE__)\s*=\s*(\{.*?\})\s*;',
+    re.S,
+)
+
+
+def _compact_json_summary(obj: Any, max_chars: int = 2500) -> str:
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return raw if len(raw) <= max_chars else raw[:max_chars] + "..."
+
+
+def extract_ssr_and_jsonld(raw_html: str) -> dict[str, Any] | None:
+    """Tier-0 extraction of SSR hydration blobs (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__) and JSON-LD."""
+    m_next = _NEXT_DATA_RE.search(raw_html)
+    if m_next:
+        try:
+            data = json.loads(m_next.group(1).strip())
+            page_props = (data.get("props") or {}).get("pageProps")
+            build_id = data.get("buildId", "")
+            payload = page_props if page_props is not None else data
+            title = ""
+            if isinstance(payload, dict):
+                title = str(payload.get("title") or payload.get("name") or "")
+            hdr = f"[__NEXT_DATA__ buildId={build_id}]" if build_id else "[__NEXT_DATA__]"
+            return {
+                "kind": "next-data",
+                "title": title,
+                "build_id": build_id,
+                "text": f"{hdr}\n{_compact_json_summary(payload)}",
+            }
+        except Exception:
+            pass
+
+    m_state = _STATE_BLOB_RE.search(raw_html)
+    if m_state:
+        kind_raw, blob = m_state.group(1), m_state.group(2)
+        try:
+            data = json.loads(blob)
+            kind = kind_raw.strip("_").lower().replace("_", "-")
+            return {
+                "kind": kind,
+                "title": "",
+                "text": f"[{kind_raw}]\n{_compact_json_summary(data)}",
+            }
+        except Exception:
+            pass
+
+    jsonld_items: list[Any] = []
+    for m in _JSONLD_RE.finditer(raw_html):
+        try:
+            parsed = json.loads(m.group(1).strip())
+            if isinstance(parsed, dict):
+                parsed = {k: v for k, v in parsed.items() if k != "@context"}
+            jsonld_items.append(parsed)
+        except Exception:
+            continue
+    if jsonld_items:
+        first = jsonld_items[0] if isinstance(jsonld_items[0], dict) else {}
+        title = str(first.get("headline") or first.get("name") or "")
+        return {
+            "kind": "json-ld",
+            "title": title,
+            "text": "[JSON-LD]\n" + _compact_json_summary(jsonld_items[0] if len(jsonld_items) == 1 else jsonld_items),
+        }
+    return None
+
+
 def read_generic_web(url: str) -> dict[str, Any]:
-    # 1. Fast direct HTTP fetch + stdlib clean text extractor
+    from snaptab.cache import get_http_validators, store_http_validators
+
+    cache_key = f"http:{url}"
+    validators = get_http_validators(cache_key)
+    req_headers: dict[str, str] = {"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"}
+    if validators:
+        if validators.get("etag"):
+            req_headers["If-None-Match"] = validators["etag"]
+        if validators.get("last_modified"):
+            req_headers["If-Modified-Since"] = validators["last_modified"]
+
+    # 1. Fast direct HTTP fetch + 304 conditional cache + SSR/JSON-LD + stdlib clean text
     try:
-        _, ct, body = _http_get(
-            url,
-            headers={"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"},
-            timeout=12.0,
-        )
+        status, ct, body, resp_hdrs = _http_get_with_headers(url, headers=req_headers, timeout=12.0)
+        if status == 304 and validators:
+            return {
+                "ok": True,
+                "not_modified": True,
+                "source": "http-304-cache",
+                "title": validators.get("title") or url,
+                "url": url,
+                "text": validators.get("text", ""),
+            }
         if is_antibot_text(body):
             return {
                 "ok": False,
@@ -572,14 +702,37 @@ def read_generic_web(url: str) -> dict[str, Any]:
                 "source": "http-native",
                 "error": "Site returned a human-verification / anti-bot challenge. Complete it in your visible browser tab first.",
             }
+        etag = resp_hdrs.get("etag", "")
+        last_mod = resp_hdrs.get("last-modified", "")
         if "text/plain" in ct.lower() or "application/json" in ct.lower():
-            return {"ok": True, "source": "http-native", "title": url, "url": url, "text": body.strip()}
+            clean_txt, idpi = sanitize_untrusted_text(body.strip())
+            store_http_validators(cache_key, clean_txt, etag=etag, last_modified=last_mod, meta={"title": url, "url": url, "source": "http-native"})
+            res: dict[str, Any] = {"ok": True, "source": "http-native", "title": url, "url": url, "text": clean_txt}
+            if idpi:
+                res["idpi_sanitized"] = True
+            return res
+
         title, text = html_to_clean_text(body)
+        ssr = extract_ssr_and_jsonld(body)
+        if ssr and len(text) < 120:
+            clean_txt, idpi = sanitize_untrusted_text(ssr["text"])
+            out_title = title or ssr.get("title") or url
+            src = f"ssr-{ssr['kind']}"
+            store_http_validators(cache_key, clean_txt, etag=etag, last_modified=last_mod, meta={"title": out_title, "url": url, "source": src})
+            res = {"ok": True, "source": src, "title": out_title, "url": url, "text": clean_txt}
+            if idpi:
+                res["idpi_sanitized"] = True
+            return res
         if text:
-            return {"ok": True, "source": "http-native", "title": title or url, "url": url, "text": text}
+            combined = f"{text}\n\n{ssr['text']}" if (ssr and ssr["kind"] == "json-ld" and len(text) < 2000) else text
+            clean_txt, idpi = sanitize_untrusted_text(combined)
+            store_http_validators(cache_key, clean_txt, etag=etag, last_modified=last_mod, meta={"title": title or url, "url": url, "source": "http-native"})
+            res = {"ok": True, "source": "http-native", "title": title or url, "url": url, "text": clean_txt}
+            if idpi:
+                res["idpi_sanitized"] = True
+            return res
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            # Might be JS-only or login-protected; let Jina try public read only if not a login wall
             pass
     except Exception:
         pass

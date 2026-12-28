@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import collections
+import hashlib
+import re
 from typing import Any
 
 SNAP_JS = r"""
 (opts) => {
-  const limit = (opts && opts.limit) || 50;
+  const detail = String((opts && opts.detail) || 'summary').toLowerCase();
+  const limit = Number((opts && opts.limit) || (detail === 'full' ? 120 : 50));
   const selector = (opts && opts.selector) || null;
   const includeAll = !!(opts && opts.all);
-  const includeHrefs = !!(opts && opts.hrefs);
+  const includeHrefs = !!(opts && opts.hrefs) || detail === 'full';
+  const viewportOnly = detail === 'full' ? false : !!(opts && opts.viewportOnly);
   const only = (opts && opts.only) ? String(opts.only).toLowerCase() : null;
   const matchRaw = (opts && opts.match) ? String(opts.match) : null;
   let matchRe = null;
@@ -34,6 +39,88 @@ SNAP_JS = r"""
     '[contenteditable="true"]'
   ].join(',');
 
+  // Zero-vision Flutter Web accessibility activation
+  let flutterA11yEnabled = false;
+  const flutterPlaceholder = document.querySelector('flt-semantics-placeholder[aria-label="Enable accessibility"], [aria-label="Enable accessibility"]');
+  if (flutterPlaceholder && !document.querySelector('flt-semantics')) {
+    try { flutterPlaceholder.click(); flutterA11yEnabled = true; } catch (_) {}
+  }
+
+  // Opportunistic zero-cost W3C WebMCP probe (navigator.modelContext)
+  let webmcp = false;
+  let webmcpTools = [];
+  try {
+    if (typeof navigator !== 'undefined' && navigator.modelContext) {
+      webmcp = true;
+      if (typeof navigator.modelContext.getTools === 'function') {
+        const t = navigator.modelContext.getTools();
+        if (Array.isArray(t)) webmcpTools = t.slice(0, 10).map(x => String((x && x.name) || x));
+      }
+    }
+  } catch (_) {}
+
+  // Deep query piercing open Shadow DOM roots and accessible same-origin iframes
+  function queryAllDeep(rootNode, sel) {
+    const out = [];
+    const seenNodes = new Set();
+    function walk(node) {
+      if (!node || !node.querySelectorAll) return;
+      for (const el of node.querySelectorAll(sel)) {
+        if (!seenNodes.has(el)) { seenNodes.add(el); out.push(el); }
+      }
+      for (const host of node.querySelectorAll('*')) {
+        if (host.shadowRoot) walk(host.shadowRoot);
+        if (host.tagName === 'IFRAME') {
+          try {
+            if (host.contentDocument) walk(host.contentDocument);
+          } catch (_) {}
+        }
+      }
+    }
+    walk(rootNode);
+    return out;
+  }
+
+  const clean = (s, maxLen = 60) => {
+    if (!s) return '';
+    const t = String(s).replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+    return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
+  };
+
+  // Level 1: Minimal landmark-only progressive disclosure
+  if (detail === 'minimal') {
+    const lmSel = 'header, nav, main, article, aside, footer, dialog[open], [role="main"], [role="navigation"], [role="dialog"], [role="banner"], [role="contentinfo"]';
+    const lmNodes = Array.from(document.querySelectorAll(lmSel));
+    const landmarks = [];
+    const seenLm = new Set();
+    for (const lm of lmNodes) {
+      const st = window.getComputedStyle(lm);
+      const r = lm.getBoundingClientRect();
+      if (st.display === 'none' || st.visibility === 'hidden' || r.width < 10 || r.height < 10) continue;
+      const name = (lm.getAttribute('role') || lm.tagName.toLowerCase()) + (lm.getAttribute('aria-label') ? `(${clean(lm.getAttribute('aria-label'), 24)})` : '');
+      const key = `${name}:${Math.round(r.top)}`;
+      if (seenLm.has(key)) continue;
+      seenLm.add(key);
+      const links = lm.querySelectorAll('a[href], [role="link"]').length;
+      const buttons = lm.querySelectorAll('button, [role="button"], [role="tab"]').length;
+      const inputs = lm.querySelectorAll('input:not([type="hidden"]), textarea, select, [role="textbox"]').length;
+      if (links || buttons || inputs) {
+        landmarks.push({ landmark: name, links, buttons, inputs });
+      }
+    }
+    return {
+      url: location.href,
+      title: clean(document.title, 80),
+      detail: 'minimal',
+      landmarks,
+      total_found: queryAllDeep(document, query).length,
+      shown: landmarks.length,
+      items: [],
+      ...(flutterA11yEnabled ? { flutter_a11y_enabled: true } : {}),
+      ...(webmcp ? { webmcp: true, webmcp_tools: webmcpTools } : {}),
+    };
+  }
+
   let root = selector ? document.querySelector(selector) : null;
   let scopedModal = false;
   if (!root && !selector && !includeAll) {
@@ -52,22 +139,35 @@ SNAP_JS = r"""
   if (!root) root = selector ? null : document;
   if (!root) return { error: `Selector not found: ${selector}`, items: [] };
 
-  document.querySelectorAll('[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
+  queryAllDeep(document, '[data-st-ref]').forEach(el => el.removeAttribute('data-st-ref'));
 
-  const nodes = Array.from(root.querySelectorAll(query));
+  const nodes = queryAllDeep(root, query);
   const items = [];
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
 
-  const clean = (s, maxLen = 60) => {
-    if (!s) return '';
-    const t = String(s).replace(/\s+/g, ' ').trim();
-    return t.length > maxLen ? t.slice(0, maxLen - 1) + '…' : t;
-  };
+  function semanticHint(el) {
+    const tid = el.getAttribute('data-testid') || el.getAttribute('data-test') || el.id || '';
+    if (tid && !/^\d+$/.test(tid)) return clean(tid, 32);
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const tokens = cls.split(/\s+/).filter(c => c.length >= 4 && !/^(flex|grid|block|inline|hidden|relative|absolute|fixed|w-|h-|p-|px-|py-|m-|mx-|my-|mt-|mb-|ml-|mr-|text-|bg-|border|rounded|shadow|gap-|items-|justify-|col-|row-)/.test(c));
+    return tokens.length ? clean(tokens[0], 32) : '';
+  }
+
+  function cardMetaFor(el) {
+    const card = el.closest('li, article, [role="listitem"], [data-card], .card');
+    if (!card || !card.parentElement) return null;
+    const sibs = Array.from(card.parentElement.children).filter(c => c.tagName === card.tagName);
+    if (sibs.length < 3) return null;
+    const p = card.parentElement;
+    const pid = p.id || p.getAttribute('role') || p.tagName.toLowerCase();
+    const cardText = clean(card.innerText || card.textContent || '', 90);
+    return { group: `${pid}:${card.tagName.toLowerCase()}`, meta: cardText };
+  }
 
   let ref = 0;
+  let belowViewport = 0;
   for (const el of nodes) {
-    if (items.length >= limit) break;
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
       continue;
@@ -78,8 +178,10 @@ SNAP_JS = r"""
     if (rect.bottom <= 0 || rect.right <= 0) continue;
     if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(50%)') continue;
 
-    const inView = rect.bottom >= 0 && rect.top <= vh * 2 && rect.right >= 0 && rect.left <= vw;
-    if (opts && opts.viewportOnly && !inView) continue;
+    const inView = rect.bottom >= 0 && rect.top <= vh && rect.right >= 0 && rect.left <= vw;
+    if (rect.top > vh) belowViewport += 1;
+    if (viewportOnly && !inView) continue;
+    if (items.length >= limit) continue;
 
     let tag = el.tagName.toLowerCase();
     const type = el.getAttribute('type') || '';
@@ -87,7 +189,8 @@ SNAP_JS = r"""
     const aria = el.getAttribute('aria-label') || el.getAttribute('title') || '';
     const placeholder = el.getAttribute('placeholder') || '';
     const text = clean(el.innerText || el.textContent || aria || el.getAttribute('alt') || '');
-    const label = text || clean(aria) || clean(placeholder);
+    const hint = !text && !aria && !placeholder ? semanticHint(el) : '';
+    const label = text || clean(aria) || clean(placeholder) || hint;
 
     if (!includeAll && tag === 'a' && /^(skip to |jump to |accessibility help)/i.test(label)) continue;
 
@@ -137,16 +240,27 @@ SNAP_JS = r"""
       }
     }
     if (el.disabled) item.disabled = true;
+    if (!includeAll) {
+      const cm = cardMetaFor(el);
+      if (cm) {
+        item.card_group = cm.group;
+        if (cm.meta && cm.meta !== label) item.card_meta = cm.meta;
+      }
+    }
     items.push(item);
   }
 
   return {
     url: location.href,
     title: clean(document.title, 80),
+    detail,
     modal: scopedModal,
+    below_viewport: belowViewport,
     total_found: nodes.length,
     shown: items.length,
     items,
+    ...(flutterA11yEnabled ? { flutter_a11y_enabled: true } : {}),
+    ...(webmcp ? { webmcp: true, webmcp_tools: webmcpTools } : {}),
   };
 }
 """
@@ -513,7 +627,7 @@ def compute_snap_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict
     prev_sigs = {_item_sig(it) for it in prev.get("items", [])}
     changed = [it for it in curr.get("items", []) if _item_sig(it) not in prev_sigs]
     unchanged = len(curr.get("items", [])) - len(changed)
-    return {
+    out = {
         "ok": curr.get("ok", True),
         "diff": True,
         "url": curr.get("url", ""),
@@ -523,3 +637,159 @@ def compute_snap_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict
         "unchanged": unchanged,
         "items": changed,
     }
+    if curr.get("seq") is not None:
+        out["seq"] = curr["seq"]
+    if prev.get("seq") is not None:
+        out["base_seq"] = prev["seq"]
+    if curr.get("below_viewport"):
+        out["below_viewport"] = curr["below_viewport"]
+    if curr.get("loop_warning"):
+        out["loop_warning"] = curr["loop_warning"]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# RoadRunner / DEPTA Repeating-Card Folding -> Read-Only TOON Tables
+# ---------------------------------------------------------------------------
+
+def _toon_escape(val: Any) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+    if "," in s or '"' in s:
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+def fold_repeating_cards_toon(
+    items: list[dict[str, Any]],
+    min_rows: int = 3,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Fold >=min_rows isomorphic sibling card items into compact read-only TOON tables."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        grp = it.get("card_group")
+        if grp and it.get("label"):
+            groups.setdefault(f"{grp}|{it.get('tag', '')}", []).append(it)
+
+    foldable = {k: v for k, v in groups.items() if len(v) >= min_rows}
+    if not foldable:
+        cleaned = [{k: v for k, v in it.items() if k not in ("card_group", "card_meta")} for it in items]
+        return cleaned, []
+
+    folded_refs: set[int] = set()
+    toon_blocks: list[str] = []
+    for key, rows in foldable.items():
+        has_meta = any(r.get("card_meta") for r in rows)
+        has_href = any(r.get("href") for r in rows)
+        cols = ["ref", "label"]
+        if has_meta:
+            cols.append("meta")
+        if has_href:
+            cols.append("href")
+        name = re.sub(r"[^a-zA-Z0-9_]", "_", key.split("|", 1)[0]).strip("_") or "cards"
+        lines = [f"{name}[{len(rows)}]{{{','.join(cols)}}}:"]
+        for r in rows:
+            folded_refs.add(int(r["ref"]))
+            vals = [str(r["ref"]), _toon_escape(r.get("label", ""))]
+            if has_meta:
+                vals.append(_toon_escape(r.get("card_meta", "")))
+            if has_href:
+                vals.append(_toon_escape(r.get("href", "")))
+            lines.append(",".join(vals))
+        toon_blocks.append("\n".join(lines))
+
+    remaining = [
+        {k: v for k, v in it.items() if k not in ("card_group", "card_meta")}
+        for it in items
+        if int(it.get("ref", -1)) not in folded_refs
+    ]
+    return remaining, toon_blocks
+
+
+# ---------------------------------------------------------------------------
+# 64-Bit SimHash + Quake-III 32-Slot Ring Buffer & Loop Detector
+# ---------------------------------------------------------------------------
+
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+
+
+def simhash64(text: str) -> int:
+    """Compute a 64-bit locality-sensitive SimHash over normalized tokens."""
+    tokens = _WORD_RE.findall((text or "").lower())
+    if not tokens:
+        return 0
+    weights = [0] * 64
+    for tok in tokens:
+        h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest(), "big")
+        for bit in range(64):
+            if (h >> bit) & 1:
+                weights[bit] += 1
+            else:
+                weights[bit] -= 1
+    out = 0
+    for bit in range(64):
+        if weights[bit] > 0:
+            out |= 1 << bit
+    return out
+
+
+def hamming_distance64(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def snap_fingerprint(snap: dict[str, Any]) -> int:
+    parts = [str(snap.get("url") or ""), str(snap.get("title") or "")]
+    for it in snap.get("items") or []:
+        parts.append(f"{it.get('tag','')}:{it.get('label','')}:{it.get('value','')}:{it.get('checked','')}")
+    for tb in snap.get("toon_blocks") or []:
+        parts.append(tb)
+    return simhash64(" ".join(parts))
+
+
+class SnapRingBuffer:
+    """Quake-III style 32-slot acknowledged snapshot ring buffer + SimHash loop breaker."""
+
+    def __init__(self, maxlen: int = 32) -> None:
+        self._maxlen = maxlen
+        self._seq: dict[str, int] = {}
+        self._ring: dict[str, collections.deque[tuple[int, dict[str, Any], int]]] = {}
+        self._action_hashes: dict[str, collections.deque[int]] = {}
+
+    def record(self, tab_key: str, snap: dict[str, Any], *, is_action: bool = False) -> tuple[int, str | None]:
+        seq = self._seq.get(tab_key, 0) + 1
+        self._seq[tab_key] = seq
+        snap["seq"] = seq
+        fp = snap_fingerprint(snap)
+        snap["simhash"] = f"{fp:016x}"
+
+        ring = self._ring.setdefault(tab_key, collections.deque(maxlen=self._maxlen))
+        ring.append((seq, snap, fp))
+
+        warning: str | None = None
+        if is_action:
+            hist = self._action_hashes.setdefault(tab_key, collections.deque(maxlen=4))
+            if len(hist) >= 2 and hamming_distance64(fp, hist[-1]) <= 3 and hamming_distance64(fp, hist[-2]) <= 3:
+                warning = (
+                    "[LOOP WARNING: Page state unchanged (SimHash Hamming<=3) across last 2 actions; "
+                    "try a different selector, scroll, or snap --all]"
+                )
+                snap["loop_warning"] = warning
+            hist.append(fp)
+        return seq, warning
+
+    def get_by_seq(self, tab_key: str, seq: int) -> dict[str, Any] | None:
+        for s, snap, _ in self._ring.get(tab_key, ()):
+            if s == seq:
+                return snap
+        return None
+
+    def get_previous(self, tab_key: str) -> dict[str, Any] | None:
+        ring = self._ring.get(tab_key)
+        if not ring or len(ring) < 2:
+            return None
+        return ring[-2][1]
+
+    def diff_from(self, tab_key: str, curr: dict[str, Any], *, since_seq: int | None = None) -> dict[str, Any]:
+        if since_seq is not None:
+            base = self.get_by_seq(tab_key, since_seq)
+            return compute_snap_diff(base, curr)
+        return compute_snap_diff(self.get_previous(tab_key), curr)

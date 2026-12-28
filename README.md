@@ -55,10 +55,10 @@ DIFF +2 (unchanged=4) | LinMhlaDoRh/snaptab | github.com/LinMhlaDoRh/snaptab
 
 ### 4-Tier Near-Zero-Token Architecture
 
-1. **Built-In Zero-Browser Web & Platform Engine (`read` / `search`)** — Native stdlib readers & searchers for **GitHub**, **YouTube** (`--subtitles` transcript deduping), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web** (clean HTML extractor + Jina Reader + Exa free search + DuckDuckGo fallback), with `--grep` line filtering and zero browser RAM.
-2. **Smart Tab-First Live Browser Bridge (`go`, `--attach`, `fetch`)** — Connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`) using native `chrome.tabs` + `chrome.scripting` (no CDP prompts, no automation banners). `snaptab go <url|keyword> --snap` reuses your already-open tab in-place or opens a new tab; `snaptab --attach fetch <path>` runs authenticated in-tab `fetch()` calls reusing your real cookies.
-3. **Zero-Screenshot Windows Desktop & Installed App Control (`app`)** — Walks the **Windows UI Automation (UIA) Accessibility Tree** of any desktop window (File Explorer, Notepad, Office, VS Code, Slack, Spotify, native Save/Open dialogs) using the exact same `[ref]` + `--diff` format, invokes controls directly via UIA `Invoke`/`Value`/`Toggle` patterns (no mouse movement needed), and discovers installed 0-token CLIs (`snaptab app installed`).
-4. **Unified Cross-App Batching & Zero-Token Macros (`run` / `macro`)** — Chain browser steps and `app.*` desktop steps in a single command, or save parameterized `{{var}}` workflows for ~0-token replay.
+1. **Built-In Zero-Browser Web & Platform Engine (`read` / `search`)** — Native stdlib readers & searchers for **GitHub**, **YouTube** (`--subtitles` transcript deduping), **Hacker News**, **Wikipedia**, **ArXiv**, **StackOverflow**, **V2EX**, **Reddit**, and the **general web** (clean HTML extractor + automatic **SSR hydration & JSON-LD** extraction for `__NEXT_DATA__` / `__NUXT__` / `__APOLLO_STATE__` + **`ETag` / `304 Not Modified`** caching + IDPI sanitization + Jina/Exa/DDG fallbacks), with `--grep` line filtering and zero browser RAM.
+2. **Smart Tab-First Live Browser Bridge (`go`, `--attach`, `fetch`)** — Connects via the **SnapTab Bridge** MV3 extension (`ws://127.0.0.1:19226`, with `chrome.storage.session` tab persistence across MV3 sleeps) using native `chrome.tabs` + `chrome.scripting` (no CDP prompts, no automation banners). Includes **3-level progressive disclosure** (`--detail minimal|summary|full`), **open Shadow DOM / same-origin iframe piercing**, **RoadRunner-style TOON card folding**, **Quake-III 32-slot ring-buffer deltas (`--since <seq>`)**, **64-bit SimHash loop warnings**, **zero-vision Flutter Web accessibility activation**, and an opportunistic **W3C WebMCP (`navigator.modelContext`)** probe.
+3. **Zero-Screenshot Windows Desktop & Installed App Control (`app`)** — Walks the **Windows UI Automation (UIA) Accessibility Tree** of any desktop window (File Explorer, Notepad, Office, VS Code, Slack, Spotify, native Save/Open dialogs) using the exact same `[ref]` + persisted `--diff` format, invokes controls directly via UIA `Invoke`/`Value`/`Toggle` patterns (no mouse movement needed), and discovers installed 0-token CLIs (`snaptab app installed`).
+4. **Unified Cross-App Batching, Deterministic Assertions & Zero-Token Macros (`run` / `assert` / `macro`)** — Chain browser steps, `assert` post-conditions (`--url-contains`, `--text-contains`, `--exists`), and `app.*` desktop steps in a single command, or save parameterized `{{var}}` workflows for ~0-token replay.
 
 ---
 
@@ -145,8 +145,12 @@ snaptab go github --snap                           # Reuse open GitHub tab (or o
 snaptab --attach tabs                              # List open tabs (compact URLs; --full for raw)
 snaptab --attach --browser edge tabs               # Target Edge when multiple browsers are open
 snaptab --attach fetch /api/me.json                # Authenticated in-tab fetch() reusing cookies
+snaptab --attach snap --detail minimal             # Landmark-only summary (~300 chars)
+snaptab --attach snap --viewport-only              # Active viewport controls + overflow counter
+snaptab --attach snap --since 3                    # Lossless ring-buffer delta since snapshot #3
 snaptab --attach snap --only inputs                # Only visible form inputs
 snaptab --attach snap --match "save|submit"        # Filter interactive elements by regex/substring
+snaptab --attach assert --url-contains /done --text-contains "Saved" --timeout-ms 5000
 snaptab --attach grep "invoice|total" --context 1  # In-browser line grep
 snaptab --attach forms                             # Structured form fields + select options
 snaptab --attach tables --max-rows 20              # Compact pipe-delimited tables
@@ -190,8 +194,9 @@ snaptab doctor
 
 ## Security & Privacy
 
-- All local daemons (`19223`, `19225`, `19226`, `19227`) bind strictly to `127.0.0.1` — never exposed to your LAN or internet.
+- All local daemons (`19223`, `19225`, `19226`, `19227`) bind strictly to `127.0.0.1`, require a per-user `X-SnapTab-Token` (`~/.snaptab/auth.token`) + `Content-Type: application/json`, and reject cross-origin (`Origin`) HTTP and web-origin WebSocket requests.
 - Password inputs (`type="password"`) are never read or printed by `snap` or `forms`.
+- Indirect prompt-injection directives and zero-width spoofing characters are sanitized on extracted web/page text (optional `SNAPTAB_UNTRUSTED_FENCE=1` boundary wrapping).
 - Anti-bot / human-verification gates (CAPTCHAs, Cloudflare Turnstile) are detected and halted cleanly — never bypassed.
 - See [SECURITY.md](SECURITY.md) for full details.
 

@@ -53,6 +53,57 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:10]
 
 
+def get_http_validators(key: str) -> dict[str, Any] | None:
+    """Return cached ETag / Last-Modified validators and cached text for HTTP 304 revalidation."""
+    index = _load_index()
+    prev = index.get(key)
+    if not prev:
+        return None
+    etag = str(prev.get("etag") or "")
+    last_modified = str(prev.get("last_modified") or "")
+    h = str(prev.get("hash") or "")
+    if not (etag or last_modified) or not h:
+        return None
+    cache_file = CACHE_DIR / f"{h}.txt"
+    if not cache_file.is_file():
+        return None
+    return {
+        "etag": etag,
+        "last_modified": last_modified,
+        "hash": h,
+        "cache_path": str(cache_file),
+        "title": prev.get("title", ""),
+        "url": prev.get("url", ""),
+        "source": prev.get("source", "http-native"),
+        "text": cache_file.read_text(encoding="utf-8", errors="replace"),
+    }
+
+
+def store_http_validators(
+    key: str,
+    text: str,
+    *,
+    etag: str = "",
+    last_modified: str = "",
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Persist HTTP validators and full body text so subsequent reads can return HTTP 304."""
+    if not (etag or last_modified) or not text:
+        return
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    h = content_hash(text)
+    cache_file = CACHE_DIR / f"{h}.txt"
+    cache_file.write_text(text, encoding="utf-8")
+    index = _load_index()
+    extra = {k: v for k, v in (meta or {}).items() if v}
+    if etag:
+        extra["etag"] = etag
+    if last_modified:
+        extra["last_modified"] = last_modified
+    index[key] = {"hash": h, "chars": len(text), "ts": time.time(), **extra}
+    _save_index(index)
+
+
 def get_fresh_cached(key: str, ttl_seconds: float = 60.0) -> dict[str, Any] | None:
     """Return a ~13-token UNCHANGED hit without hitting the network if cached within ttl_seconds."""
     index = _load_index()

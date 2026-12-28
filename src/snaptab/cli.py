@@ -280,11 +280,27 @@ def _short_text(s: str, max_len: int = 55) -> str:
 
 def _format_snap(data: dict[str, Any]) -> str:
     modal_tag = "[modal] " if data.get("modal") else ""
+    seq_tag = f" #{data['seq']}" if data.get("seq") is not None else ""
+    if data.get("detail") == "minimal":
+        hdr = f"{modal_tag}[minimal]{seq_tag} {_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | total={data.get('total_found', 0)}"
+        lines = [hdr]
+        for lm in data.get("landmarks", []):
+            lines.append(f"- {lm['landmark']}: {lm['links']} links, {lm['buttons']} buttons, {lm['inputs']} inputs")
+        if data.get("webmcp"):
+            lines.append(f"[webmcp] tools={data.get('webmcp_tools', [])}")
+        return "\n".join(lines)
     if data.get("diff"):
-        hdr = f"{modal_tag}DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}) | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
+        base_tag = f" from #{data['base_seq']}" if data.get("base_seq") is not None else ""
+        hdr = f"{modal_tag}DIFF +{data.get('shown', 0)} (unchanged={data.get('unchanged', 0)}{base_tag}){seq_tag} | {_short_text(data.get('title', ''), 50)} | {_short_url(data.get('url', ''), 60)}"
     else:
-        hdr = f"{modal_tag}{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}"
+        hdr = f"{modal_tag}{_short_text(data.get('title', ''), 55)} | {_short_url(data.get('url', ''), 65)} | {data.get('shown', 0)}/{data.get('total_found', 0)}{seq_tag}"
     lines = [hdr]
+    if data.get("loop_warning"):
+        lines.append(str(data["loop_warning"]))
+    if data.get("flutter_a11y_enabled"):
+        lines.append("[flutter] accessibility tree activated")
+    if data.get("webmcp"):
+        lines.append(f"[webmcp] tools={data.get('webmcp_tools', [])}")
     for item in data.get("items", []):
         ref = item["ref"]
         tag = TAG_SHORT.get(item["tag"], item["tag"])
@@ -310,6 +326,10 @@ def _format_snap(data: dict[str, Any]) -> str:
             rrefs = ",".join(str(r) for r in (item.get("repeat_refs") or []))
             parts.append(f"(+{extra} more: {rrefs})" if rrefs else f"(+{extra} more)")
         lines.append(" ".join(parts))
+    for tb in data.get("toon_blocks", []):
+        lines.append(tb)
+    if data.get("below_viewport", 0) > 0:
+        lines.append(f"(+{data['below_viewport']} more controls below; scroll to reveal)")
     return "\n".join(lines)
 
 
@@ -338,8 +358,9 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         print(res.get("body", ""))
     elif op == "text":
         from snaptab.cache import check_or_store
+        from snaptab.web import sanitize_untrusted_text
 
-        raw_txt = str(res.get("text") or "")
+        raw_txt, _ = sanitize_untrusted_text(str(res.get("text") or ""))
         sel_key = str(res.get("_selector") or "")
         cached = check_or_store(
             f"text:{res.get('url', '')}:{sel_key}",
@@ -349,7 +370,12 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         )
         print(f"{_short_text(res.get('title', ''), 60)} | {_short_url(res.get('url', ''), 75)}")
         print("---")
-        print(cached["text"])
+        if os.environ.get("SNAPTAB_UNTRUSTED_FENCE") == "1":
+            print("<<<UNTRUSTED_WEB_CONTENT>>>")
+            print(cached["text"])
+            print("<<<END_UNTRUSTED_WEB_CONTENT>>>")
+        else:
+            print(cached["text"])
     elif op == "grep":
         print(
             f"GREP {res.get('matches_shown', 0)}/{res.get('total_matches', 0)} "
@@ -473,11 +499,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-chars", type=int, default=3500)
 
     sp = sub.add_parser("snap", help="List visible interactive elements with @ref IDs")
+    sp.add_argument("--detail", default="summary", choices=["minimal", "summary", "full"], help="Progressive disclosure level (minimal landmarks, summary refs, or full)")
     sp.add_argument("--limit", type=int, default=50)
     sp.add_argument("--selector", default=None)
     sp.add_argument("--viewport-only", action="store_true")
-    sp.add_argument("--all", action="store_true", help="Disable modal auto-scoping and repeated-item collapsing")
+    sp.add_argument("--all", action="store_true", help="Disable modal auto-scoping, TOON card folding, and repeated-item collapsing")
     sp.add_argument("--diff", action="store_true", help="Return only added/changed elements since last snap")
+    sp.add_argument("--since", type=int, default=None, help="Compute lossless delta against a specific snapshot sequence ID (#seq)")
     sp.add_argument("--hrefs", action="store_true", help="Include link href URLs (omitted by default to save tokens)")
     sp.add_argument("--match", default=None, help="Filter elements by case-insensitive substring or regex")
     sp.add_argument("--only", default=None, choices=["inputs", "buttons", "links"], help="Filter element category")
@@ -553,6 +581,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("wait", help="Wait for selector or milliseconds")
     sp.add_argument("--ms", type=int, default=1000)
     sp.add_argument("--selector", default=None)
+
+    sp = sub.add_parser("assert", help="Deterministic post-condition assertion with bounded polling")
+    sp.add_argument("--url-contains", default=None)
+    sp.add_argument("--text-contains", default=None)
+    sp.add_argument("--exists", default=None, help="@ref or CSS selector that must exist")
+    sp.add_argument("--timeout-ms", type=int, default=5000)
+    sp.add_argument("--poll-ms", type=int, default=200)
 
     sp = sub.add_parser("eval", help="Evaluate JavaScript expression on page")
     sp.add_argument("js")
@@ -1199,11 +1234,13 @@ def main() -> None:
         params = {"url": args.url, "method": args.method, "headers": hdrs, "body": args.body, "max_chars": args.max_chars}
     elif args.cmd == "snap":
         params = {
+            "detail": args.detail,
             "limit": args.limit,
             "selector": args.selector,
             "viewport_only": args.viewport_only,
             "all": args.all,
             "diff": args.diff,
+            "since": args.since,
             "hrefs": args.hrefs,
             "match": args.match,
             "only": args.only,
@@ -1248,6 +1285,14 @@ def main() -> None:
         params = {"direction": args.direction, "px": args.px}
     elif args.cmd == "wait":
         params = {"ms": args.ms, "selector": args.selector}
+    elif args.cmd == "assert":
+        params = {
+            "url_contains": args.url_contains,
+            "text_contains": args.text_contains,
+            "exists": args.exists,
+            "timeout_ms": args.timeout_ms,
+            "poll_ms": args.poll_ms,
+        }
     elif args.cmd == "eval":
         params = {"js": args.js}
     elif args.cmd == "upload":
