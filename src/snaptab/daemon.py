@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import traceback
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,72 @@ def state_file(port: int) -> Path:
     return STATE_DIR / f"daemon-{port}.json"
 
 
+_TRACKING_PARAMS_EXACT = frozenset({"fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "ref", "si"})
+
+_CLOSED_SHADOW_INIT_JS = r"""
+(() => {
+  if (window.__stClosedShadowHooked) return;
+  window.__stClosedShadowHooked = true;
+  const orig = Element.prototype && Element.prototype.attachShadow;
+  if (typeof orig === 'function') {
+    Element.prototype.attachShadow = function(init) {
+      if (init && init.mode === 'closed') {
+        try { window.__stHasClosedShadow = true; } catch (_) {}
+      }
+      return orig.call(this, init);
+    };
+  }
+})();
+"""
+
+
+def _canon_url(url: str) -> str:
+    """Canonical URL for tab identity: lower host, strip www/default port/trailing slash/tracking params; keep SPA hash routes."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urllib.parse.urlparse(raw)
+        if p.scheme not in ("http", "https"):
+            return raw.rstrip("/").lower()
+        host = (p.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        netloc = host
+        if p.port and not ((p.scheme == "http" and p.port == 80) or (p.scheme == "https" and p.port == 443)):
+            netloc = f"{host}:{p.port}"
+        path = (p.path or "").rstrip("/")
+        qs = [
+            (k, v)
+            for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+            if not (k.lower().startswith("utm_") or k.lower() in _TRACKING_PARAMS_EXACT)
+        ]
+        qs.sort()
+        frag = p.fragment if p.fragment.startswith(("/", "!/")) else ""
+        return urllib.parse.urlunparse((p.scheme, netloc, path, "", urllib.parse.urlencode(qs), frag))
+    except Exception:
+        return raw.rstrip("/").lower()
+
+
+def _site_key(url: str) -> str:
+    """Return canonical host[:port] for same-site tab reuse matching."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urllib.parse.urlparse(raw)
+        if p.scheme not in ("http", "https"):
+            return ""
+        host = (p.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if p.port and not ((p.scheme == "http" and p.port == 80) or (p.scheme == "https" and p.port == 443)):
+            return f"{host}:{p.port}"
+        return host
+    except Exception:
+        return ""
+
+
 class BrowserController:
     """Owns a Playwright persistent context or attaches to a live Chromium browser via CDP."""
 
@@ -61,6 +128,7 @@ class BrowserController:
         self._ring = SnapRingBuffer(maxlen=32, db_path=STATE_DIR / f"ring-{profile}.sqlite")
         self._shadow_apis = ShadowApiRecorder()
         self._attached_pages: set[int] = set()
+        self._kept_pages: set[int] = set()
         self._op_count: int = 0
         self._proc_cache: dict[str, str] = {}
         self._start_browser()
@@ -70,6 +138,11 @@ class BrowserController:
         if pid in self._attached_pages:
             return
         self._attached_pages.add(pid)
+        if self._browser is None:
+            try:
+                page.add_init_script(_CLOSED_SHADOW_INIT_JS)
+            except Exception:
+                pass
         if os.environ.get("SNAPTAB_CANVAS_HOOK") == "1":
             try:
                 page.add_init_script(CANVAS_HOOK_JS)
@@ -170,6 +243,10 @@ class BrowserController:
 
         if not self._ctx.pages:
             self._ctx.new_page()
+        try:
+            self._ctx.add_init_script(_CLOSED_SHADOW_INIT_JS)
+        except Exception:
+            pass
         self._active_index = 0
         for pg in self._all_pages():
             self._attach_page_listeners(pg)
@@ -388,6 +465,40 @@ class BrowserController:
                 continue
         return loc
 
+    def _pick_candidate_selector(self, candidates: list[Any], *, require_enabled: bool = True) -> tuple[str, Any] | None:
+        """Return (selector, locator) for the first cached selector matching a visible, interactable element (no waiting)."""
+        p = self.page
+        frames = [p.main_frame] + [fr for fr in p.frames if fr != p.main_frame]
+        for raw in candidates:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            clean_s = s[1:] if s.startswith("@") else s
+            for fr in frames:
+                try:
+                    if clean_s.isdigit():
+                        base_loc = fr.locator(f'[data-st-ref="{clean_s}"]')
+                    elif clean_s.startswith("text="):
+                        base_loc = fr.get_by_text(clean_s[5:], exact=False)
+                    else:
+                        base_loc = fr.locator(clean_s)
+                    cnt = base_loc.count()
+                    if cnt <= 0:
+                        continue
+                    for idx in range(min(cnt, 10)):
+                        item = base_loc.nth(idx)
+                        try:
+                            if not item.is_visible():
+                                continue
+                            if require_enabled and not item.is_enabled():
+                                continue
+                            return s, item
+                        except Exception:
+                            continue
+                except Exception:
+                    continue
+        return None
+
     def _maybe_settle(self, params: dict[str, Any]) -> None:
         if params.get("settle"):
             try:
@@ -547,6 +658,7 @@ class BrowserController:
                 },
             )
             res = {"ok": "error" not in data, **data}
+            has_closed_shadow = bool(res.pop("_has_closed_shadow", False))
             tab_key = f"tab:{self._active_index}"
             if res.get("ok"):
                 # Cross-origin OOPIF child frame collection (same-origin iframes already pierced in SNAP_JS)
@@ -598,10 +710,12 @@ class BrowserController:
                             continue
 
                     # Closed Shadow DOM rescue via bounded CDP DOM.getDocument(pierce=True)
-                    closed_items = self._cdp_rescue_closed_shadow()
-                    if closed_items:
-                        res["items"].extend(closed_items)
-                        res["total_found"] = int(res.get("total_found", 0)) + len(closed_items)
+                    # Only invoke when closed shadow roots were detected (or attached to pre-loaded CDP page)
+                    if has_closed_shadow or self._browser is not None:
+                        closed_items = self._cdp_rescue_closed_shadow()
+                        if closed_items:
+                            res["items"].extend(closed_items)
+                            res["total_found"] = int(res.get("total_found", 0)) + len(closed_items)
 
                 if not params.get("all") and isinstance(res.get("items"), list):
                     rem, toon_blocks = fold_repeating_cards_toon(res["items"])
@@ -731,7 +845,15 @@ class BrowserController:
             return {"ok": "error" not in data, **data}
 
         if op == "click":
-            target = params.get("ref") if params.get("ref") is not None else params["target"]
+            chosen_sel: str | None = None
+            chosen_loc: Any = None
+            cands = params.get("selector_candidates")
+            if isinstance(cands, list) and cands:
+                picked = self._pick_candidate_selector(cands, require_enabled=True)
+                if not picked:
+                    return {"ok": False, "code": "CACHE_MISS", "error": "No live visible cached selector matched"}
+                chosen_sel, chosen_loc = picked
+            target = chosen_sel if chosen_sel else (params.get("ref") if params.get("ref") is not None else params["target"])
             t_str = str(target).strip()
             find_meta: dict[str, Any] | None = None
             if t_str.lower().startswith("find="):
@@ -785,11 +907,13 @@ class BrowserController:
             t_clean = t_str.lstrip("@")
             if t_clean.startswith("n") and t_clean[1:].isdigit():
                 return self._attach_post_snap(self._cdp_interact_backend_node("click", int(t_clean[1:])), params)
-            loc = self._resolve_locator(target)
+            loc = chosen_loc if chosen_loc is not None else self._resolve_locator(target)
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
             loc.click(timeout=timeout)
             out_res: dict[str, Any] = {"ok": True, "url": self.page.url, "title": self.page.title()}
+            if chosen_sel:
+                out_res["selector_used"] = chosen_sel
             if find_meta:
                 out_res["zero_snap"] = {"label": find_meta.get("label"), "score": find_meta.get("score"), "margin": find_meta.get("margin")}
             if os.name == "nt" and (params.get("auto_handoff") or os.environ.get("SNAPTAB_AUTO_HANDOFF") == "1"):
@@ -808,7 +932,15 @@ class BrowserController:
             return {"ok": True}
 
         if op == "fill":
-            target = params.get("ref") if params.get("ref") is not None else params["target"]
+            chosen_sel_f: str | None = None
+            chosen_loc_f: Any = None
+            cands_f = params.get("selector_candidates")
+            if isinstance(cands_f, list) and cands_f:
+                picked_f = self._pick_candidate_selector(cands_f, require_enabled=True)
+                if not picked_f:
+                    return {"ok": False, "code": "CACHE_MISS", "error": "No live visible cached selector matched"}
+                chosen_sel_f, chosen_loc_f = picked_f
+            target = chosen_sel_f if chosen_sel_f else (params.get("ref") if params.get("ref") is not None else params["target"])
             text = str(params["text"])
             t_str = str(target).strip()
             find_meta_f: dict[str, Any] | None = None
@@ -832,7 +964,7 @@ class BrowserController:
             t_clean = t_str.lstrip("@")
             if t_clean.startswith("n") and t_clean[1:].isdigit():
                 return self._attach_post_snap(self._cdp_interact_backend_node("fill", int(t_clean[1:]), text=text), params)
-            loc = self._resolve_locator(target)
+            loc = chosen_loc_f if chosen_loc_f is not None else self._resolve_locator(target)
             timeout = int(params.get("timeout", 10000))
             loc.scroll_into_view_if_needed(timeout=timeout)
             try:
@@ -846,16 +978,26 @@ class BrowserController:
             if params.get("submit"):
                 loc.press("Enter")
             fill_out: dict[str, Any] = {"ok": True, "url": self.page.url}
+            if chosen_sel_f:
+                fill_out["selector_used"] = chosen_sel_f
             if find_meta_f:
                 fill_out["zero_snap"] = {"label": find_meta_f.get("label"), "score": find_meta_f.get("score"), "margin": find_meta_f.get("margin")}
             return self._attach_post_snap(fill_out, params)
 
         if op == "type":
-            target = params.get("ref") if params.get("ref") is not None else params.get("target")
+            chosen_sel_t: str | None = None
+            chosen_loc_t: Any = None
+            cands_t = params.get("selector_candidates")
+            if isinstance(cands_t, list) and cands_t:
+                picked_t = self._pick_candidate_selector(cands_t, require_enabled=True)
+                if not picked_t:
+                    return {"ok": False, "code": "CACHE_MISS", "error": "No live visible cached selector matched"}
+                chosen_sel_t, chosen_loc_t = picked_t
+            target = chosen_sel_t if chosen_sel_t else (params.get("ref") if params.get("ref") is not None else params.get("target"))
             text = str(params["text"])
             delay = int(params.get("delay_ms", 20))
             if target is not None:
-                loc = self._resolve_locator(target)
+                loc = chosen_loc_t if chosen_loc_t is not None else self._resolve_locator(target)
                 timeout = int(params.get("timeout", 10000))
                 loc.scroll_into_view_if_needed(timeout=timeout)
                 loc.click(timeout=timeout)
@@ -865,7 +1007,10 @@ class BrowserController:
             self.page.keyboard.type(text, delay=delay)
             if params.get("submit"):
                 self.page.keyboard.press("Enter")
-            return self._attach_post_snap({"ok": True, "url": self.page.url}, params)
+            out_t: dict[str, Any] = {"ok": True, "url": self.page.url}
+            if chosen_sel_t:
+                out_t["selector_used"] = chosen_sel_t
+            return self._attach_post_snap(out_t, params)
 
         if op == "back":
             self.page.go_back(wait_until="domcontentloaded", timeout=15000)
@@ -881,21 +1026,42 @@ class BrowserController:
 
         if op == "press":
             key = params["key"]
-            target = params.get("ref") or params.get("target")
+            chosen_sel_p: str | None = None
+            chosen_loc_p: Any = None
+            cands_p = params.get("selector_candidates")
+            if isinstance(cands_p, list) and cands_p:
+                picked_p = self._pick_candidate_selector(cands_p, require_enabled=False)
+                if not picked_p:
+                    return {"ok": False, "code": "CACHE_MISS", "error": "No live visible cached selector matched"}
+                chosen_sel_p, chosen_loc_p = picked_p
+            target = chosen_sel_p if chosen_sel_p else (params.get("ref") or params.get("target"))
             if target is not None:
-                self._resolve_locator(target).press(key)
+                loc_p = chosen_loc_p if chosen_loc_p is not None else self._resolve_locator(target)
+                loc_p.press(key, timeout=int(params.get("timeout", 10000)))
             else:
                 self.page.keyboard.press(key)
-            return self._attach_post_snap(
-                {"ok": True, "url": self.page.url, "title": self.page.title()}, params
-            )
+            out_p: dict[str, Any] = {"ok": True, "url": self.page.url, "title": self.page.title()}
+            if chosen_sel_p:
+                out_p["selector_used"] = chosen_sel_p
+            return self._attach_post_snap(out_p, params)
 
         if op == "select":
-            target = params.get("ref") if params.get("ref") is not None else params["target"]
+            chosen_sel_s: str | None = None
+            chosen_loc_s: Any = None
+            cands_s = params.get("selector_candidates")
+            if isinstance(cands_s, list) and cands_s:
+                picked_s = self._pick_candidate_selector(cands_s, require_enabled=True)
+                if not picked_s:
+                    return {"ok": False, "code": "CACHE_MISS", "error": "No live visible cached selector matched"}
+                chosen_sel_s, chosen_loc_s = picked_s
+            target = chosen_sel_s if chosen_sel_s else (params.get("ref") if params.get("ref") is not None else params["target"])
             value = str(params["value"])
-            loc = self._resolve_locator(target)
-            loc.select_option(value=value)
-            return self._attach_post_snap({"ok": True}, params)
+            loc = chosen_loc_s if chosen_loc_s is not None else self._resolve_locator(target)
+            loc.select_option(value=value, timeout=int(params.get("timeout", 10000)))
+            out_s: dict[str, Any] = {"ok": True}
+            if chosen_sel_s:
+                out_s["selector_used"] = chosen_sel_s
+            return self._attach_post_snap(out_s, params)
 
         if op == "scroll":
             direction = params.get("direction", "down")
@@ -1021,22 +1187,101 @@ class BrowserController:
             if not raw_target:
                 return {"ok": False, "error": "Missing target URL or keyword"}
             pages = self._all_pages()
-            needle = raw_target.lower()
-            for i, p in enumerate(pages):
-                if needle in (p.url or "").lower() or needle in (p.title() or "").lower():
-                    self._active_index = i
-                    p.bring_to_front()
-                    return self._attach_post_snap(
-                        {"ok": True, "reused": True, "index": i, "title": p.title(), "url": p.url},
-                        params,
-                    )
+            live_ids = {id(pg) for pg in pages}
+            self._kept_pages.intersection_update(live_ids)
             looks_like_url = bool(
                 re.match(r"^(https?://|file://)", raw_target, re.I)
                 or (re.match(r"^[\w-]+(\.[\w-]+)+([/:?#].*)?$", raw_target) and " " not in raw_target)
             )
-            if not looks_like_url:
+            if looks_like_url:
+                full_url = raw_target if re.match(r"^(https?:|file:)", raw_target, re.I) else "https://" + raw_target
+                if params.get("new_tab"):
+                    res_new = self.execute("newtab", {"url": full_url})
+                    if res_new.get("ok"):
+                        if params.get("keep"):
+                            self._kept_pages.add(id(self.page))
+                        res_new["reused"] = False
+                        res_new["reuse_reason"] = "new-tab"
+                        return self._attach_post_snap(res_new, params)
+                    return res_new
+
+                c_target = _canon_url(full_url)
+                t_site = _site_key(full_url)
+                t_path = urllib.parse.urlparse(full_url).path.rstrip("/")
+                exact_idx: int | None = None
+                best_idx: int | None = None
+                best_score = -1
+                for i, p in enumerate(pages):
+                    pu = p.url or ""
+                    if _canon_url(pu) == c_target:
+                        exact_idx = i
+                        break
+                    if id(p) in self._kept_pages or not t_site or _site_key(pu) != t_site:
+                        continue
+                    ppath = urllib.parse.urlparse(pu).path.rstrip("/")
+                    # Prefer same pathname (+4), then root/home (+2), over deep content pages (+0); tie-break active (+1)
+                    score = (4 if ppath == t_path else (2 if not ppath else 0)) + (1 if i == self._active_index else 0)
+                    if score > best_score:
+                        best_score, best_idx = score, i
+                if exact_idx is not None:
+                    p = pages[exact_idx]
+                    self._active_index = exact_idx
+                    p.bring_to_front()
+                    if params.get("keep"):
+                        self._kept_pages.add(id(p))
+                    return self._attach_post_snap(
+                        {"ok": True, "reused": True, "reuse_reason": "exact", "index": exact_idx, "title": p.title(), "url": p.url},
+                        params,
+                    )
+                if best_idx is not None:
+                    p = pages[best_idx]
+                    self._active_index = best_idx
+                    p.goto(full_url, wait_until="domcontentloaded", timeout=30000)
+                    p.bring_to_front()
+                    if params.get("keep"):
+                        self._kept_pages.add(id(p))
+                    return self._attach_post_snap(
+                        {"ok": True, "reused": True, "navigated": True, "reuse_reason": "same-site", "index": best_idx, "title": p.title(), "url": p.url},
+                        params,
+                    )
+                # Protect kept active tab when navigating to a different site: open a new tab instead of overwriting it
+                if pages and id(self.page) in self._kept_pages:
+                    res_new = self.execute("newtab", {"url": full_url})
+                    if res_new.get("ok"):
+                        if params.get("keep"):
+                            self._kept_pages.add(id(self.page))
+                        res_new["reused"] = False
+                        res_new["reuse_reason"] = "new-tab"
+                        return self._attach_post_snap(res_new, params)
+                    return res_new
+                res_open = self.execute("open", {**params, "url": full_url})
+                if res_open.get("ok"):
+                    if params.get("keep"):
+                        self._kept_pages.add(id(self.page))
+                    res_open["reused"] = False
+                    res_open["reuse_reason"] = "active-tab"
+                return res_open
+            toks = [t for t in re.findall(r"[a-z0-9]+", raw_target.lower()) if t]
+            best_idx = None
+            best_score = -1
+            for i, p in enumerate(pages):
+                hay = f"{p.title()} {p.url}".lower()
+                hit = sum(1 for t in toks if t in hay)
+                if toks and hit == len(toks):
+                    score = hit * 10 + (2 if raw_target.lower() in hay else 0) + (1 if i == self._active_index else 0)
+                    if score > best_score:
+                        best_score, best_idx = score, i
+            if best_idx is None:
                 return {"ok": False, "error": f"No open tab matching '{raw_target}' and it is not a URL."}
-            return self.execute("open", {**params, "url": raw_target})
+            p = pages[best_idx]
+            self._active_index = best_idx
+            p.bring_to_front()
+            if params.get("keep"):
+                self._kept_pages.add(id(p))
+            return self._attach_post_snap(
+                {"ok": True, "reused": True, "reuse_reason": "keyword", "index": best_idx, "title": p.title(), "url": p.url},
+                params,
+            )
 
         if op == "tabs":
             pages = self._all_pages()
@@ -1064,6 +1309,8 @@ class BrowserController:
                     return {"ok": False, "error": f"No open tab matching '{target}'"}
             self._active_index = idx
             pages[idx].bring_to_front()
+            if params.get("keep"):
+                self._kept_pages.add(id(pages[idx]))
             return self._attach_post_snap(
                 {"ok": True, "index": idx, "title": pages[idx].title(), "url": pages[idx].url},
                 params,
@@ -1085,6 +1332,7 @@ class BrowserController:
             pages = self._all_pages()
             idx = int(params["index"]) if params.get("index") is not None else self._active_index
             if 0 <= idx < len(pages):
+                self._kept_pages.discard(id(pages[idx]))
                 pages[idx].close()
                 self._active_index = max(0, min(self._active_index, len(pages) - 2))
             return {"ok": True, "remaining": len(self._all_pages())}

@@ -10,8 +10,16 @@ uv.lock
 venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 .env
+.freebuff/
 .DS_Store
 Thumbs.db
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 **/obj/
 **/bin/

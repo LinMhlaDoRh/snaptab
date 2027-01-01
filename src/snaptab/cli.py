@@ -364,6 +364,19 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         return 0 if res.get("ok") else 1
 
     if not res.get("ok"):
+        if op == "form_fill" and not res.get("error"):
+            parts = []
+            if res.get("filled_count") is not None:
+                parts.append(f"filled={res.get('filled_count')}")
+            if res.get("not_found"):
+                parts.append("not_found=" + ",".join(str(x) for x in res["not_found"][:8]))
+            if res.get("blocked_sensitive"):
+                parts.append("blocked=" + ",".join(str((b.get("key") if isinstance(b, dict) else b)) for b in res["blocked_sensitive"][:8]))
+            if res.get("mismatches"):
+                parts.append("mismatch=" + ",".join(str((m.get("key") if isinstance(m, dict) else m)) for m in res["mismatches"][:8]))
+            detail = " ".join(parts) if parts else "form fill failed"
+            print(f"ERROR [FORM_FILL]: {detail} | {_short_url(res.get('url', ''), 75)}", file=sys.stderr)
+            return 1
         code = res.get("code")
         prefix = f"ERROR [{code}]: " if code else "ERROR: "
         print(f"{prefix}{res.get('error', 'unknown error')}", file=sys.stderr)
@@ -411,6 +424,31 @@ def _print_result(op: str, res: dict[str, Any], as_json: bool, full_urls: bool =
         )
         for line in res.get("lines", []):
             print(line)
+    elif op == "form_fill":
+        rev_tag = f" revealed={res.get('newly_revealed')}" if res.get("newly_revealed") else ""
+        print(
+            f"OK filled={res.get('filled_count', 0)} submitted={res.get('submitted', False)}{rev_tag} "
+            f"| {_short_url(res.get('url', ''), 75)}"
+        )
+        if "snap" in res:
+            print(_format_snap(res["snap"]))
+    elif op == "replay":
+        tag = "HEALED" if res.get("healed") else "OK"
+        sel = str(res.get("healed_selector") or res.get("selector_used") or "")
+        sel_tag = f" [{_short_text(sel, 40)}]" if sel else ""
+        print(f"{tag} replay{sel_tag} | {_short_text(res.get('title', ''), 50)} | {_short_url(res.get('url', ''), 75)}")
+        if "snap" in res:
+            print(_format_snap(res["snap"]))
+    elif op == "find":
+        print(
+            f"FOUND \"{_short_text(str(res.get('label', '')), 50)}\" score={res.get('score')} "
+            f"margin={res.get('margin')} -> {res.get('selector', '')}"
+        )
+    elif op == "dismiss_cookies":
+        state = "dismissed=true" if res.get("dismissed") else "dismissed=false"
+        cache_tag = " cached" if res.get("from_cache") else ""
+        lbl = f" \"{_short_text(str(res.get('label', '')), 40)}\"" if res.get("label") else ""
+        print(f"{state}{cache_tag}{lbl} | {_short_url(res.get('url', ''), 75)}")
     elif op == "forms":
         print(f"FORMS {res.get('shown', 0)} field(s) | {_short_text(res.get('title', ''), 50)} | {_short_url(res.get('url', ''), 60)}")
         for f in res.get("fields", []):
@@ -518,6 +556,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("target", help="URL or open-tab keyword")
     sp.add_argument("--snap", action="store_true", help="Also return compact interactive snapshot")
     sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--keep", action="store_true", help="Protect the target tab from future same-site reuse")
+    sp.add_argument("--new-tab", action="store_true", dest="new_tab", help="Force a genuinely new tab (skip exact and same-site reuse)")
 
     sp = sub.add_parser("fetch", help="Authenticated in-tab fetch() reusing the active tab's cookies/session")
     sp.add_argument("url", help="Relative or absolute URL to fetch from inside the active tab")
@@ -659,6 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("index")
     sp.add_argument("--snap", action="store_true", help="Also return compact interactive snapshot of the switched tab")
     sp.add_argument("--diff", action="store_true")
+    sp.add_argument("--keep", action="store_true", help="Protect this tab from future same-site reuse")
 
     sp = sub.add_parser("newtab", help="Open a new tab")
     sp.add_argument("url", nargs="?", default=None)
@@ -1385,7 +1426,13 @@ def main() -> None:
     if args.cmd == "open":
         params = {"url": args.url, "snap": args.snap, "limit": args.limit, "wait_until": args.wait_until}
     elif args.cmd == "go":
-        params = {"target": args.target, "snap": args.snap, "limit": args.limit}
+        params = {
+            "target": args.target,
+            "snap": args.snap,
+            "limit": args.limit,
+            "keep": bool(args.keep),
+            "new_tab": bool(args.new_tab),
+        }
     elif args.cmd == "fetch":
         hdrs: dict[str, str] = {}
         for h in args.header:
@@ -1481,7 +1528,7 @@ def main() -> None:
     elif args.cmd in ("run", "macro"):
         params = {"steps": mixed_steps or []}
     elif args.cmd == "tab":
-        params = {"index": args.index, "snap": args.snap, "diff": args.diff}
+        params = {"index": args.index, "snap": args.snap, "diff": args.diff, "keep": bool(args.keep)}
     elif args.cmd == "newtab":
         params = {"url": args.url}
     elif args.cmd == "closetab":
@@ -1564,14 +1611,15 @@ def main() -> None:
         if args.snap:
             base_params["snap"] = True
 
-        # 1. Fast 0-token path: try cached durable selectors in order
-        for sel in entry.get("selectors") or []:
-            try_params = {**base_params, "target": sel, "timeout": 2500}
+        # 1. Fast 0-token path: one call resolves all cached selectors in-page (no per-selector timeouts)
+        cached_selectors = [str(x) for x in (entry.get("selectors") or []) if str(x).strip()]
+        if cached_selectors:
+            try_params = {**base_params, "selector_candidates": cached_selectors, "timeout": 2500}
             res_try = _send_browser(op_cached, try_params)
             if res_try.get("ok"):
                 bump_hit(cur_url, args.intent)
                 res_try["cache_hit"] = True
-                res_try["selector_used"] = sel
+                res_try["selector_used"] = str(res_try.get("selector_used") or cached_selectors[0])
                 sys.exit(_print_result("replay", res_try, args.as_json))
 
         # 2. Automatic self-healing fallback

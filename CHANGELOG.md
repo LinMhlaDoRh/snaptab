@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.0 — 2027-01-02
+
+- **Compact CLI Output & Actionable Failure Diagnostics (`src/snaptab/cli.py`)**:
+  - Added compact default formatting for `form-fill` (234 → 12 local est. tokens, −94.9%), `find` (60 → 16, −73.3%), `dismiss-cookies` (31 → 11, −64.5%), and `replay` (33 → 19 warm / 30 → 16 stale, −42.4% / −46.7%) while preserving `--json` verbatim and preserving `--snap`/`--diff` post-action output on `form-fill` and `replay`.
+  - Replaced generic `ERROR: unknown error` on `form-fill` failures with compact structured diagnostics (`ERROR [FORM_FILL]: filled=... not_found=... blocked=... mismatch=...`).
+- **Single-Call Visibility-Aware Replay (`src/snaptab/cli.py`, `src/snaptab/daemon.py`, `src/snaptab/extension/background.js`)**:
+  - `snaptab replay` now sends all cached `selector_candidates` in a single browser call instead of sequential 2.5 s timeouts.
+  - Checks visibility and enabled state across frames and duplicate matches (stamping `data-st-cand-hit="1"` in MV3 so hidden duplicate `nth(0)` elements are skipped), returning fast `CACHE_MISS` when none match.
+  - Verified **8.62× faster** stale-selector replay (`5,749.69 → 667.00 ms` median, n=30 interleaved) and **8.61× faster** hidden-first replay (`5,716.89 → 664.12 ms`, n=10).
+- **Smart `go` Tab Routing & Context Protection (`src/snaptab/daemon.py`, `src/snaptab/extension/background.js`, `src/snaptab/cli.py`)**:
+  - Canonical URL matching normalizes `www.`, default ports, trailing slashes, and exact tracking parameters (`utm_*`, `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `ref`, `si`) while preserving meaningful params (`ref_id`, `reference`, `refresh`) and SPA hash routes (`#/...`).
+  - Added `--keep` on `go` and `tab` (persisted in `chrome.storage.session` in MV3) and `--new-tab` on `go` (checked first, overriding both exact and same-site reuse).
+  - Same-site reuse protects pinned and `--keep` tabs (including cross-site protection in the daemon) and prefers matching pathnames or site homepages over deep content pages. Verified live in Chromium MV3 (YouTube 2× search: `3 → 1` tab; canonical tracking URL: `2 → 1` tab).
+- **Fast Closed-Shadow-DOM Gating & Resource Fixes (`src/snaptab/daemon.py`, `src/snaptab/dom.py`, `src/snaptab/extension/background.js`, `src/snaptab/config.py`)**:
+  - Gated `_cdp_rescue_closed_shadow()` behind a lightweight `attachShadow({mode: 'closed'})` init hook on persistent contexts (always still active in CDP `--attach` mode), cutting 1,500-node Big DOM `snap` daemon op latency by **3.11×** (`187.69 → 60.37 ms` median, n=30 interleaved) and browser process-tree CPU by **−19.2%**.
+  - Fixed `SnapRingBuffer` SQLite connection leak on Windows (`WinError 32`), fixed `waitForTabLoad` navigation race in `background.js`, added `SNAPTAB_STATE_DIR` env override in `config.py`, and isolated `ChildJobObject` verification in `tests/test_v08_phase1.py`.
+
+## 1.1.0 — 2026-12-29
+
+- **Native C CLI Shim & Warm `.NET 10` UIA Ops (`src/snaptab/shim/snaptab_shim.c`, `src/snaptab/uia_worker/Program.cs`)**: Added 167 KB native C shim (`~26 ms` cold start vs `~415 ms` Python CLI), warm `.NET 10` UIA actions, and push `SetWinEventHook` `#32770` OS dialog handoff (`[HANDOFF: UIA_DIALOG]`).
+- **Block-Mode `form-fill`, Zero-Snap `find=`, Code Mode `eval-proc`, ProvDOM & VAC (`src/snaptab/dom.py`, `src/snaptab/daemon.py`, `src/snaptab/cli.py`)**: Added single-turn IBM 3270-style `form-fill --submit`, natural-language `find=` targeting with fail-closed margin and third-party taint checks, cached `eval-proc` procedures, and Out-of-Band Verifiable Action Cards (`--vac`).
+- **CI Fixes (`b53a70e`)**: Tightened base64 IDPI regex boundary, eval result key handling, and CJK `estimate_tokens` assertion.
+
 ## 1.0.0 — 2026-12-28
 
 - **Security, Native Messaging, & Policy Engine (`v0.8.0` milestone)**:

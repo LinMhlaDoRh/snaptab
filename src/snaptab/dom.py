@@ -350,6 +350,7 @@ SNAP_JS = r"""
     total_found: nodes.length,
     shown: items.length,
     items,
+    ...(window.__stHasClosedShadow ? { _has_closed_shadow: true } : {}),
     ...(flutterA11yEnabled ? { flutter_a11y_enabled: true } : {}),
     ...(docsCanvasLines.length ? { docs_canvas_lines: docsCanvasLines } : {}),
     ...(webmcp ? { webmcp: true, webmcp_tools: webmcpTools } : {}),
@@ -1217,8 +1218,10 @@ class SnapRingBuffer:
         return conn
 
     def _init_wal(self) -> None:
+        conn: sqlite3.Connection | None = None
         try:
-            with self._connect() as conn:
+            conn = self._connect()
+            with conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS snap_ring (
@@ -1244,12 +1247,20 @@ class SnapRingBuffer:
                         continue
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _persist_slot(self, tab_key: str, seq: int, snap: dict[str, Any], fp: int) -> None:
         if self._db_path is None:
             return
+        conn: sqlite3.Connection | None = None
         try:
-            with self._connect() as conn:
+            conn = self._connect()
+            with conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO snap_ring (tab_key, seq, simhash, snap_json) VALUES (?, ?, ?, ?)",
                     (tab_key, seq, f"{fp:016x}", json.dumps(snap, ensure_ascii=False, separators=(",", ":"))),
@@ -1258,6 +1269,12 @@ class SnapRingBuffer:
                 conn.execute("DELETE FROM snap_ring WHERE tab_key = ? AND seq <= ?", (tab_key, min_keep))
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def record(self, tab_key: str, snap: dict[str, Any], *, is_action: bool = False) -> tuple[int, str | None]:
         seq = self._seq.get(tab_key, 0) + 1

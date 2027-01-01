@@ -82,7 +82,7 @@ function connect() {
   ws.onopen = () => {
     connecting = false;
     setBadge(true);
-    const hello = { type: "hello", browser: detectBrowserName(), version: "1.0.0" };
+    const hello = { type: "hello", browser: detectBrowserName(), version: "1.2.0" };
     if (bridgeToken) hello.token = bridgeToken;
     ws.send(JSON.stringify(hello));
   };
@@ -123,6 +123,69 @@ function connect() {
 chrome.tabs.onActivated.addListener(({ tabId }) => {
   setActiveTabId(tabId);
 });
+
+// Tabs marked "keep" are protected from automatic same-site reuse/navigation
+let keptTabIds = new Set();
+let keptTabsHydrated = false;
+async function hydrateKeptTabs() {
+  if (keptTabsHydrated) return;
+  keptTabsHydrated = true;
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get("stKeptTabs");
+      if (data && Array.isArray(data.stKeptTabs)) keptTabIds = new Set(data.stKeptTabs);
+    }
+  } catch (_) {}
+}
+function saveKeptTabs() {
+  try {
+    if (chrome.storage && chrome.storage.session) chrome.storage.session.set({ stKeptTabs: Array.from(keptTabIds) });
+  } catch (_) {}
+}
+function markKeptTab(tabId) {
+  if (tabId == null) return;
+  keptTabIds.add(tabId);
+  saveKeptTabs();
+}
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (keptTabIds.delete(tabId)) saveKeptTabs();
+});
+
+const TRACKING_PARAMS_EXACT = new Set(["fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "ref", "si"]);
+function canonicalUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return s.replace(/\/+$/, "").toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const port = u.port ? `:${u.port}` : "";
+    const path = u.pathname.replace(/\/+$/, "");
+    const qs = Array.from(u.searchParams.entries())
+      .filter(([k]) => {
+        const kl = k.toLowerCase();
+        return !(kl.startsWith("utm_") || TRACKING_PARAMS_EXACT.has(kl));
+      })
+      .sort((a, b) => (a[0] !== b[0] ? a[0].localeCompare(b[0]) : a[1].localeCompare(b[1])));
+    const query = qs.length ? "?" + qs.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&") : "";
+    const hash = u.hash && (u.hash.startsWith("#/") || u.hash.startsWith("#!/")) ? u.hash : "";
+    return `${u.protocol}//${host}${port}${path}${query}${hash}`;
+  } catch (_) {
+    return s.replace(/\/+$/, "").toLowerCase();
+  }
+}
+function siteKey(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    return u.port ? `${host}:${u.port}` : host;
+  } catch (_) {
+    return "";
+  }
+}
 
 // Keep service worker awake and auto-reconnect every 15s
 chrome.alarms.create("st-keepalive", { periodInMinutes: 0.25 });
@@ -201,7 +264,7 @@ async function execInTab(tabId, func, args = [], world = "ISOLATED") {
   }
 }
 
-function waitForTabLoad(tabId, timeoutMs = 20000) {
+function waitForTabLoad(tabId, timeoutMs = 20000, expectedUrl = null) {
   return new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -216,6 +279,11 @@ function waitForTabLoad(tabId, timeoutMs = 20000) {
     };
     const timer = setTimeout(finish, timeoutMs);
     chrome.tabs.onUpdated.addListener(listener);
+    // Avoid waiting full timeout if the tab already completed loading before listener attached
+    chrome.tabs.get(tabId).then((t) => {
+      if (!t || t.status !== "complete") return;
+      if (!expectedUrl || canonicalUrl(t.url || "") === canonicalUrl(expectedUrl)) finish();
+    }).catch(() => {});
   });
 }
 
@@ -1253,6 +1321,7 @@ async function handleCommand(op, params) {
     if (tab.windowId != null) {
       try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (_) {}
     }
+    if (params.keep) markKeptTab(tab.id);
     return { ok: true, index: idx, tab_id: tab.id, title: tab.title || "", url: tab.url || "" };
   }
 
@@ -1476,6 +1545,55 @@ async function handleCommand(op, params) {
   if (["click", "hover", "fill", "type", "select", "press", "scroll"].includes(op)) {
     const tab = await resolveTab(null, true);
     const effParams = { ...params };
+    if (Array.isArray(effParams.selector_candidates) && effParams.selector_candidates.length) {
+      const requireEnabled = op !== "press";
+      const foundSel = await execInTab(
+        tab.id,
+        (cands, needEnabled) => {
+          const interactable = (el) => {
+            if (!el || !el.isConnected) return false;
+            if (el.closest("[inert], [hidden], [aria-hidden='true']")) return false;
+            if (needEnabled && (el.disabled || el.getAttribute("aria-disabled") === "true")) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) < 0.05) return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= 2 && r.height >= 2;
+          };
+          for (const raw of cands) {
+            const s = String(raw || "").trim();
+            if (!s) continue;
+            let el = null;
+            try {
+              if (/^@?\d+$/.test(s)) {
+                const cand = document.querySelector(`[data-st-ref="${s.replace(/^@/, "")}"]`);
+                if (interactable(cand)) el = cand;
+              } else if (s.startsWith("text=")) {
+                const needle = s.slice(5).toLowerCase();
+                el = Array.from(document.querySelectorAll('a, button, [role="button"], input, [role="link"]')).find(
+                  (c) => interactable(c) && ((c.innerText || c.value || c.textContent || "").toLowerCase().includes(needle))
+                ) || null;
+              } else {
+                const all = document.querySelectorAll(s);
+                for (let i = 0; i < Math.min(all.length, 10); i++) {
+                  if (interactable(all[i])) { el = all[i]; break; }
+                }
+              }
+            } catch (_) { el = null; }
+            if (el) {
+              document.querySelectorAll("[data-st-cand-hit]").forEach((e) => e.removeAttribute("data-st-cand-hit"));
+              el.setAttribute("data-st-cand-hit", "1");
+              return s;
+            }
+          }
+          return null;
+        },
+        [effParams.selector_candidates, requireEnabled]
+      );
+      if (!foundSel) return { ok: false, code: "CACHE_MISS", error: "No live visible cached selector matched" };
+      effParams.target = '[data-st-cand-hit="1"]';
+      delete effParams.ref;
+      effParams._selector_used = foundSel;
+    }
     const rawTarget = String(effParams.ref != null ? effParams.ref : (effParams.target || "")).trim();
     if ((op === "click" || op === "fill") && /^find=/i.test(rawTarget)) {
       const findRes = await handleOp("find", {
@@ -1491,6 +1609,7 @@ async function handleCommand(op, params) {
       delete effParams.ref;
     }
     const res = await execInTab(tab.id, pageInteract, [op, effParams]);
+    if (res && res.ok && effParams._selector_used) res.selector_used = effParams._selector_used;
     if (res && res.ok && res.trustedKey) {
       try {
         await chrome.tabs.update(tab.id, { active: true });
@@ -1654,52 +1773,97 @@ async function handleCommand(op, params) {
   if (op === "go") {
     const rawTarget = String(params.target || params.url || "").trim();
     if (!rawTarget) return { ok: false, error: "Missing target URL or keyword" };
+    await hydrateKeptTabs();
     const tabs = await getTabs();
     const looksLikeUrl = /^(https?:\/\/|file:\/\/)/i.test(rawTarget) || (/^[\w-]+(\.[\w-]+)+([/:?#].*)?$/.test(rawTarget) && !rawTarget.includes(" "));
     const fullUrl = looksLikeUrl ? (/^(https?:|file:)/i.test(rawTarget) ? rawTarget : "https://" + rawTarget) : null;
 
-    let matchTab = null;
+    let tab = null;
+    let reused = false;
+    let reuseReason = "";
+    let needNavigate = false;
     if (fullUrl) {
-      const norm = fullUrl.replace(/\/+$/, "").toLowerCase();
-      matchTab = tabs.find((t) => (t.url || "").replace(/\/+$/, "").toLowerCase() === norm);
-      if (!matchTab) {
-        try {
-          const parsed = new URL(fullUrl);
-          const wantPath = parsed.pathname.replace(/\/+$/, "");
-          if (!wantPath) {
-            matchTab = tabs.find((t) => {
-              try { return new URL(t.url || "").hostname.toLowerCase() === parsed.hostname.toLowerCase(); }
-              catch (_) { return false; }
-            });
+      if (!params.new_tab) {
+        const cTarget = canonicalUrl(fullUrl);
+        const tSite = siteKey(fullUrl);
+        let tPath = "";
+        try { tPath = new URL(fullUrl).pathname.replace(/\/+$/, ""); } catch (_) {}
+        const exact = tabs.find((t) => canonicalUrl(t.url || "") === cTarget);
+        if (exact) {
+          tab = exact;
+          reused = true;
+          reuseReason = "exact";
+        } else if (tSite) {
+          // Same-site intelligent reuse: protect pinned + kept tabs; prefer same pathname (+4), then homepage (+2), over deep content pages (+0); tie-break active (+1)
+          let best = null;
+          let bestScore = -1;
+          for (const cand of tabs) {
+            const curl = cand.url || "";
+            if (isInternalUrl(curl) || cand.pinned || keptTabIds.has(cand.id)) continue;
+            if (siteKey(curl) !== tSite) continue;
+            let cpath = "";
+            try { cpath = new URL(curl).pathname.replace(/\/+$/, ""); } catch (_) {}
+            const score = (cpath === tPath ? 4 : (!cpath ? 2 : 0)) + (cand.active ? 1 : 0);
+            if (score > bestScore) { bestScore = score; best = cand; }
           }
-        } catch (_) {}
+          if (best) {
+            tab = best;
+            reused = true;
+            reuseReason = "same-site";
+            needNavigate = true;
+          }
+        }
       }
     } else {
+      // Keyword: token-based match over title + URL, preferring exact substring and active tab
+      const tokens = rawTarget.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
       const needle = rawTarget.toLowerCase();
-      matchTab = tabs.find(
-        (t) => (t.title || "").toLowerCase().includes(needle) || (t.url || "").toLowerCase().includes(needle)
-      );
+      let best = null;
+      let bestScore = -1;
+      for (const cand of tabs) {
+        const hay = `${cand.title || ""} ${cand.url || ""}`.toLowerCase();
+        const hits = tokens.filter((tok) => hay.includes(tok)).length;
+        if (!tokens.length || hits !== tokens.length) continue;
+        const score = hits * 10 + (hay.includes(needle) ? 2 : 0) + (cand.active ? 1 : 0);
+        if (score > bestScore) { bestScore = score; best = cand; }
+      }
+      if (best) { tab = best; reused = true; reuseReason = "keyword"; }
     }
 
-    let tab = matchTab;
-    let reused = true;
     if (tab) {
       setActiveTabId(tab.id);
-      await chrome.tabs.update(tab.id, { active: true });
+      if (needNavigate) {
+        const waitP = waitForTabLoad(tab.id, 20000, fullUrl);
+        await chrome.tabs.update(tab.id, { url: fullUrl, active: true });
+        await waitP;
+        tab = await chrome.tabs.get(tab.id);
+      } else {
+        await chrome.tabs.update(tab.id, { active: true });
+      }
       if (tab.windowId != null) {
         try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (_) {}
       }
     } else if (fullUrl) {
       reused = false;
+      reuseReason = "new-tab";
       tab = await chrome.tabs.create({ url: fullUrl, active: true });
       setActiveTabId(tab.id);
-      await waitForTabLoad(tab.id, 20000);
+      await waitForTabLoad(tab.id, 20000, fullUrl);
       tab = await chrome.tabs.get(tab.id);
     } else {
       return { ok: false, error: `No open tab matching '${rawTarget}' and it is not a URL.` };
     }
+    if (params.keep) markKeptTab(tab.id);
 
-    const res = { ok: true, reused, tab_id: tab.id, url: tab.url || "", title: tab.title || "" };
+    const res = {
+      ok: true,
+      reused,
+      reuse_reason: reuseReason,
+      navigated: needNavigate || undefined,
+      tab_id: tab.id,
+      url: tab.url || "",
+      title: tab.title || "",
+    };
     if (params.snap && !isInternalUrl(tab.url || "")) {
       const snapRes = await execInTab(tab.id, pageSnap, [
         {

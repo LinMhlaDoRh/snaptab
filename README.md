@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/LinMhlaDoRh/snaptab/releases"><img src="https://img.shields.io/badge/release-v1.1.0-111827?style=flat-square" alt="Release v1.1.0"></a>
+  <a href="https://github.com/LinMhlaDoRh/snaptab/releases"><img src="https://img.shields.io/badge/release-v1.2.0-111827?style=flat-square" alt="Release v1.2.0"></a>
   <a href="https://github.com/LinMhlaDoRh/snaptab/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/LinMhlaDoRh/snaptab/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10+-2563eb?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License"></a>
@@ -40,7 +40,7 @@ Most AI browser tools burn thousands of tokens per step on full-page screenshots
 | Vision / Screenshot Loops | ~18,000–32,000 tokens | Rarely | Fragile pixels | Automation bar |
 | Full-Surface Browser MCP (25–75 tools) | ~5,000–17,000+ tokens | Rarely | Separate server | CDP prompt / bar |
 | Raw CDP (`chrome://inspect`) | ~3,000–8,000 tokens | Yes | No | Re-prompts `"Allow remote debugging?"` |
-| **SnapTab `v1.1.0`** | **~16–450 tokens** *(16 tok 8-field `form-fill`; 32 tok `find=` / `replay`; 532-tok 5-tool MCP)* | **Yes (Chrome, Edge, Brave)** | **Yes (`.NET 10` UIA + `SetWinEventHook`, 718 ms 6-step)** | **None (Pinned MV3 + Native Messaging + 26 ms C Shim)** |
+| **SnapTab `v1.2.0`** | **~12–450 tokens** *(12 tok 8-field `form-fill`; 16 tok `find` / `replay`; 532-tok 5-tool MCP)* | **Yes (Chrome, Edge, Brave)** | **Yes (`.NET 10` UIA + `SetWinEventHook`, 718 ms 6-step)** | **None (Pinned MV3 + Native Messaging + 26 ms C Shim)** |
 
 ---
 
@@ -133,7 +133,21 @@ Every number below is measured live on real websites, live browser tabs, and liv
 | **Wikipedia** (`Python`) | 1,209,672 chars (~302,418 tok) | **1,153 chars (~289 tok, -99.90%)** · 309 ms | **1,658 chars (~415 tok, -99.86%)** · 357 ms | **178 chars (~45 tok, -99.99%)** · 529 ms |
 | **GitHub** (`LinMhlaDoRh/snaptab`) | 350,555 chars (~87,639 tok) | **623 chars (~156 tok, -99.82%)** · 415 ms | **1,373 chars (~344 tok, -99.61%)** · 321 ms | **166 chars (~42 tok, -99.95%)** · 378 ms |
 
-### 2. `v1.1.0` Speed & Round-Trip Elimination (Live Before vs. After)
+### 2. `v1.2.0` Verified Interleaved Benchmarks (BEFORE `v1.1.0` vs. AFTER `v1.2.0`)
+
+Measured with alternating BEFORE/AFTER repetitions on identical local fixtures with semantic DOM verification (token counts are local `snaptab.dom.estimate_tokens` estimates, not provider-reported LLM tokens):
+
+| Scenario (Interleaved Reps) | `v1.1.0` (BEFORE) | `v1.2.0` (AFTER) | Gain |
+|---|---|---|---|
+| **Big DOM `snap` daemon op** (1,500 nodes, n=30) | 187.69 ms median (P95 217.52 ms) | **60.37 ms median** (P95 73.80 ms) | **3.11× faster (−67.8%)** |
+| **`replay` stale first 2 selectors** (n=30) | 5,749.69 ms · 30 est. tok | **667.00 ms · 16 est. tok** | **8.62× faster · −46.7% tok** |
+| **`replay` hidden first selector** (n=10) | 5,716.89 ms · 29 est. tok | **664.12 ms · 16 est. tok** | **8.61× faster · −44.8% tok** |
+| **`form-fill` 8 fields CLI** (n=30) | 234 est. tok (904 chars) | **12 est. tok** (50 chars) | **−94.9% local est. tok** |
+| **`find` / `dismiss-cookies` CLI** (n=15 each) | 60 / 31 est. tok | **16 / 11 est. tok** | **−73.3% / −64.5% tok** |
+| **Live Chromium MV3 `go` repeat search** (2× search) | 3 tabs (2 duplicates created) | **1 tab** (0 duplicates; `--keep`/`--new-tab` honored) | **−66.7% tabs** |
+| **Browser process-tree CPU / RSS** (full benchmark) | 65.08 s CPU · 589.93 MB RSS | **52.61 s CPU · 563.08 MB RSS** | **−19.2% CPU · −4.6% RSS** |
+
+### 3. `v1.1.0` Speed & Round-Trip Elimination (Live Before vs. After)
 
 | Live Benchmark (Same Machine, Zero Mocks) | Before (`v1.0.0`) | After (`v1.1.0`) | Gain |
 |---|---|---|---|
@@ -143,7 +157,7 @@ Every number below is measured live on real websites, live browser tabs, and liv
 | **Zero-Snap Natural Click** (`click "find=btn:Submit Order"`) | 2 turns (`snap` + `click`) | **345.3 ms · 32 tok** (1 call, 0 prior `snap`) | **1 LLM turn eliminated** |
 | **Real `#32770` OS Dialog Handoff** | Manual recovery turns | **Push `SetWinEventHook` → `[HANDOFF: UIA_DIALOG]` (`@dN`)** | **Live-verified on Win32 `#32770`** |
 
-### 3. End-to-End Ability Workflows (Total Tokens Across All Steps)
+### 4. End-to-End Ability Workflows (Total Tokens Across All Steps)
 
 | Live Workflow | Steps Executed | Total Tokens | Wall Time |
 |---|---|---|---|
@@ -201,7 +215,10 @@ snaptab search web "latest python release" --limit 5   # optional: set EXA_API_K
 ### Live Open Tabs & Compact DOM (`go` / `--attach` / `fetch`)
 
 ```bash
-snaptab go github --snap                              # Reuse open GitHub tab (or open new tab) + snap
+snaptab go github --snap                              # Reuse open GitHub tab (canonical/same-site) + snap
+snaptab go https://youtube.com/results?search_query=py --keep   # Protect tab from future same-site reuse
+snaptab go https://github.com --new-tab               # Force a genuinely new tab (skip exact & same-site reuse)
+snaptab --attach tab 0 --keep                         # Switch to tab 0 and protect it from reuse
 snaptab --attach tabs                                 # List open tabs (--full for untruncated URLs)
 snaptab --attach --browser edge tabs                  # Target Edge when multiple browsers are open
 snaptab --attach fetch /api/me.json                   # Authenticated in-tab fetch() reusing session cookies
@@ -222,9 +239,11 @@ snaptab --attach upload ./chart.png                   # CSP-safe file upload (no
 
 ```bash
 snaptab --attach dismiss-cookies                      # Dismiss cookie banner (prefers Reject All) & cache per domain
+snaptab --attach form-fill '{"email":"a@b.com"}' --submit --snap  # 1-turn block form fill + compact output
+snaptab --attach find "btn:Submit Order"              # Zero-snap natural target resolution
 snaptab --attach fill 1 "Deploy v2" --settle --diff   # Fill + MutationObserver settle + DOM diff
 snaptab --attach click 4 --diff --cache-as checkout   # Click + record durable selectors for 0-token replay
-snaptab --attach replay checkout                      # 0-token warm replay (auto-heals if DOM changes)
+snaptab --attach replay checkout                      # Single-call visibility-aware replay (fast CACHE_MISS self-heal)
 snaptab cache list                                    # Inspect cached action intents
 snaptab cache clear --intent checkout                 # Remove a cached intent
 snaptab --attach assert --url-contains /done --text-contains "Saved" --timeout-ms 5000
@@ -286,7 +305,7 @@ snaptab doctor
 # Install editable with dev dependencies
 uv pip install -e ".[dev]"
 
-# Run syntax checks and the full 59-test unit + live integration suite
+# Run syntax checks and the full unit + live integration test suite
 node --check src/snaptab/extension/background.js
 uv run --with pytest pytest -v
 

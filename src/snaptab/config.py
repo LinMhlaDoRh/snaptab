@@ -14,7 +14,7 @@ DEFAULT_BRIDGE_WS_PORT = int(os.environ.get("SNAPTAB_BRIDGE_WS_PORT", "19226"))
 DEFAULT_DESKTOP_PORT = int(os.environ.get("SNAPTAB_DESKTOP_PORT", "19227"))
 DEFAULT_PROFILE = os.environ.get("SNAPTAB_PROFILE", "default")
 
-STATE_DIR = Path.home() / ".snaptab"
+STATE_DIR = Path(os.environ.get("SNAPTAB_STATE_DIR") or (Path.home() / ".snaptab"))
 AUTH_TOKEN_PATH = STATE_DIR / "auth.token"
 PINNED_EXTENSION_ID = os.environ.get("SNAPTAB_EXTENSION_ID", "hoahpellelagommhpigdiijbhmekbiod")
 NATIVE_HOST_NAME = "com.snaptab.bridge"

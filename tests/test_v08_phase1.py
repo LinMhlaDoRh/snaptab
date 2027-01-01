@@ -116,10 +116,19 @@ def test_windows_protected_dacl_and_job_object_live(tmp_path: Path) -> None:
     assert "(I)" not in out, f"Expected SE_DACL_PROTECTED with no inherited ACEs, got:\n{out}"
     assert "NT AUTHORITY\\SYSTEM:(F)" in out
 
-    # Verify ChildJobObject activates and closes cleanly on Windows
-    job = ChildJobObject()
-    assert job.activate() is True
-    job.close()
+    # Verify ChildJobObject activates and closes cleanly in an isolated child process
+    # (closing a KILL_ON_JOB_CLOSE handle terminates processes assigned to the job, so never assign pytest itself)
+    job_check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from snaptab.win_security import ChildJobObject; j = ChildJobObject(); ok = j.activate(); print(f'ACTIVATE={ok}', flush=True); j.close()",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert "ACTIVATE=True" in job_check.stdout, f"ChildJobObject failed to activate: stdout={job_check.stdout!r} stderr={job_check.stderr!r}"
 
 
 def test_declarative_policy_forbid_approve_and_taint_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
